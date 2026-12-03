@@ -6,3 +6,22 @@ plugins {
   alias(libs.plugins.secrets) apply false
   alias(libs.plugins.google.services) apply false
 }
+
+tasks.register("buildDebugApk") {
+  group = "packaging"
+  description = "Assembles and exports the NeonPulse Debug APK."
+  dependsOn(":app:exportDebugApk")
+}
+
+tasks.register("buildReleaseApk") {
+  group = "packaging"
+  description = "Assembles and exports the signed NeonPulse Release APK."
+  dependsOn(":app:exportReleaseApk")
+}
+
+tasks.register("buildReleaseBundle") {
+  group = "packaging"
+  description = "Assembles and exports the signed NeonPulse Release AAB bundle."
+  dependsOn(":app:exportReleaseBundle")
+}
+

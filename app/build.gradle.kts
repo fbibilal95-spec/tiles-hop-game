@@ -142,3 +142,40 @@ dependencies {
   // "ksp"(libs.androidx.room.compiler)
   // "ksp"(libs.moshi.kotlin.codegen)
 }
+
+val appVersionName = android.defaultConfig.versionName ?: "1.0"
+val distOutputDir = layout.buildDirectory.dir("outputs/dist")
+
+tasks.register<Copy>("exportDebugApk") {
+  group = "packaging"
+  description = "Builds and exports a versioned Debug APK into app/build/outputs/dist."
+  dependsOn("assembleDebug")
+  from(layout.buildDirectory.dir("outputs/apk/debug")) {
+    include("*.apk")
+    rename(".*\\.apk", "NeonPulse-v${appVersionName}-debug.apk")
+  }
+  into(distOutputDir)
+}
+
+tasks.register<Copy>("exportReleaseApk") {
+  group = "packaging"
+  description = "Builds and exports a versioned Release APK into app/build/outputs/dist."
+  dependsOn("assembleRelease")
+  from(layout.buildDirectory.dir("outputs/apk/release")) {
+    include("*.apk")
+    rename(".*\\.apk", "NeonPulse-v${appVersionName}-release.apk")
+  }
+  into(distOutputDir)
+}
+
+tasks.register<Copy>("exportReleaseBundle") {
+  group = "packaging"
+  description = "Builds and exports a versioned Release AAB bundle into app/build/outputs/dist."
+  dependsOn("bundleRelease")
+  from(layout.buildDirectory.dir("outputs/bundle/release")) {
+    include("*.aab")
+    rename(".*\\.aab", "NeonPulse-v${appVersionName}-release.aab")
+  }
+  into(distOutputDir)
+}
+
