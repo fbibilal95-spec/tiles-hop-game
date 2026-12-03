@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.drawscope.withTransform
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import com.example.data.NeonThemePalette
@@ -59,10 +60,12 @@ class Neon3DRenderer {
         val bass = engine.bassEnergy
         val mid = engine.midEnergy
         val horizonY = h * 0.39f
-        val fov = minOf(w, h) * 0.98f
+        val fov = minOf(w, h) * (0.98f + engine.cameraFovKick * 0.06f)
 
-        val shakeX = if (engine.cameraShake > 0f) sin(engine.worldTime * 55f) * engine.cameraShake * 14f else 0f
-        val shakeY = if (engine.cameraShake > 0f) cos(engine.worldTime * 48f) * engine.cameraShake * 10f else 0f
+        val shakeX = engine.cameraShakeOffsetX
+        val shakeY = engine.cameraShakeOffsetY
+        val rollDeg = engine.cameraShakeRollDeg
+        val shakeZoom = 1f + engine.cameraShake * engine.cameraShake * 0.045f + engine.cameraFovKick * 0.025f
         val camX = engine.cameraX
         val camY = 3.9f + bass * 0.12f
         val camZ = engine.cameraZ
@@ -76,7 +79,7 @@ class Neon3DRenderer {
             return Projected(sx, sy, scale, relZ)
         }
 
-        // 1. Deep Cosmic Synthwave Sky Gradient
+        // Base sky fill behind transform so camera roll/shake never reveals dark corners
         drawRect(
             brush = Brush.verticalGradient(
                 colorStops = arrayOf(
@@ -89,73 +92,83 @@ class Neon3DRenderer {
             )
         )
 
-        // Horizon radial bloom behind the Neon Hexagon
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(
-                    palette.primaryNeon.copy(alpha = 0.34f + bass * 0.28f),
-                    palette.accentGlow.copy(alpha = 0.14f + mid * 0.12f),
-                    Color.Transparent
-                ),
-                center = Offset(w * 0.5f + shakeX * 0.3f, horizonY + shakeY * 0.3f),
-                radius = w * (0.58f + bass * 0.14f)
-            ),
-            radius = w * (0.58f + bass * 0.14f),
-            center = Offset(w * 0.5f + shakeX * 0.3f, horizonY + shakeY * 0.3f)
-        )
-
-        // 2. Twinkling Starfield
-        for (i in 0 until engine.stars.size) {
-            val s = engine.stars[i]
-            val twinkle = 0.35f + 0.65f * ((sin(engine.worldTime * s.twinkleSpeed + s.phase) + 1f) * 0.5f)
-            drawCircle(
-                color = Color.White.copy(alpha = twinkle * 0.85f),
-                radius = s.size,
-                center = Offset(s.normX * w, s.normY * h)
-            )
-        }
-
-        // 3. Background Audio Visualizer: Pulsing Neon Hexagon on Horizon!
-        drawNeonHexagonVisualizer(
-            centerX = w * 0.5f - camX * 14f + shakeX * 0.35f,
-            centerY = horizonY - h * 0.085f + shakeY * 0.35f,
-            baseRadius = minOf(w, h) * 0.155f,
-            rotation = engine.hexagonRotation,
-            bass = bass,
-            mid = mid,
-            palette = palette
-        )
-
-        // 4. Digital Wireframe Mountains & Cyber Pyramids on Horizon
-        drawDigitalMountains(w, horizonY + shakeY * 0.4f, camX, bass, palette)
-
-        // 5. Perspective Horizon Cyber Grid & Track Light Rails
-        drawHorizonGrid(w, h, horizonY, camX, camZ, bass, palette, ::project)
-
-        // 6. Symmetrical Neon Palm Trees (Sorted far -> near) with Floor Reflections
-        val sortedPalms = engine.palmTrees.sortedByDescending { it.z }
-        for (i in 0 until sortedPalms.size) {
-            val palm = sortedPalms[i]
-            if (palm.z > camZ + 1.5f && palm.z < camZ + 125f) {
-                drawNeonPalmTree(palm, camZ, bass, palette, ::project)
+        // Apply multi-axis Camera Shake roll & subtle FOV punch around screen center
+        withTransform({
+            if (rollDeg != 0f) {
+                rotate(degrees = rollDeg, pivot = Offset(w * 0.5f, h * 0.5f))
             }
+            if (shakeZoom > 1.0005f) {
+                scale(scaleX = shakeZoom, scaleY = shakeZoom, pivot = Offset(w * 0.5f, h * 0.5f))
+            }
+        }) {
+            // Horizon radial bloom behind the Neon Hexagon
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(
+                        palette.primaryNeon.copy(alpha = 0.34f + bass * 0.28f),
+                        palette.accentGlow.copy(alpha = 0.14f + mid * 0.12f),
+                        Color.Transparent
+                    ),
+                    center = Offset(w * 0.5f + shakeX * 0.5f, horizonY + shakeY * 0.5f),
+                    radius = w * (0.58f + bass * 0.14f)
+                ),
+                radius = w * (0.58f + bass * 0.14f),
+                center = Offset(w * 0.5f + shakeX * 0.5f, horizonY + shakeY * 0.5f)
+            )
+
+            // 2. Twinkling Starfield (subtle distant parallax shake)
+            for (i in 0 until engine.stars.size) {
+                val s = engine.stars[i]
+                val twinkle = 0.35f + 0.65f * ((sin(engine.worldTime * s.twinkleSpeed + s.phase) + 1f) * 0.5f)
+                drawCircle(
+                    color = Color.White.copy(alpha = twinkle * 0.85f),
+                    radius = s.size,
+                    center = Offset(s.normX * w + shakeX * 0.28f, s.normY * h + shakeY * 0.28f)
+                )
+            }
+
+            // 3. Background Audio Visualizer: Pulsing Neon Hexagon on Horizon!
+            drawNeonHexagonVisualizer(
+                centerX = w * 0.5f - camX * 14f + shakeX * 0.55f,
+                centerY = horizonY - h * 0.085f + shakeY * 0.55f,
+                baseRadius = minOf(w, h) * 0.155f,
+                rotation = engine.hexagonRotation,
+                bass = bass,
+                mid = mid,
+                palette = palette
+            )
+
+            // 4. Digital Wireframe Mountains & Cyber Pyramids on Horizon
+            drawDigitalMountains(w, horizonY + shakeY * 0.65f, camX - shakeX * 0.025f, bass, palette)
+
+            // 5. Perspective Horizon Cyber Grid & Track Light Rails
+            drawHorizonGrid(w, h, horizonY, camX, camZ, bass, palette, ::project)
+
+            // 6. Symmetrical Neon Palm Trees (Sorted far -> near) with Floor Reflections
+            val sortedPalms = engine.palmTrees.sortedByDescending { it.z }
+            for (i in 0 until sortedPalms.size) {
+                val palm = sortedPalms[i]
+                if (palm.z > camZ + 1.5f && palm.z < camZ + 125f) {
+                    drawNeonPalmTree(palm, camZ, bass, palette, ::project)
+                }
+            }
+
+            // 7. Glassmorphic Neon Tiles with Center Diamonds & Shockwave Ripples (Far -> Near)
+            for (i in engine.tiles.size - 1 downTo 0) {
+                val tile = engine.tiles[i]
+                if (tile.z < camZ + 1.2f || tile.z > camZ + 120f) continue
+                drawGlassNeonTile(tile, engine.worldTime, bass, palette, ::project)
+            }
+
+            // 8. Glowing Curved Comet Trail Behind the Ball
+            drawCometTrail(engine, palette, ::project)
+
+            // 9. 3D Neon Energy Ball (with subtle landing shadow ring on y = 0)
+            drawNeonBall(engine, palette, ::project)
+
+            // 10. 3D Particle Bursts
+            drawParticles(engine, ::project)
         }
-
-        // 7. Glassmorphic Neon Tiles with Center Diamonds & Shockwave Ripples (Far -> Near)
-        for (i in engine.tiles.size - 1 downTo 0) {
-            val tile = engine.tiles[i]
-            if (tile.z < camZ + 1.2f || tile.z > camZ + 120f) continue
-            drawGlassNeonTile(tile, engine.worldTime, bass, palette, ::project)
-        }
-
-        // 8. Glowing Curved Comet Trail Behind the Ball
-        drawCometTrail(engine, palette, ::project)
-
-        // 9. 3D Neon Energy Ball (with subtle landing shadow ring on y = 0)
-        drawNeonBall(engine, palette, ::project)
-
-        // 10. 3D Particle Bursts
-        drawParticles(engine, ::project)
 
         // 11. Floating "PERFECT" / "GOOD" / "BEAT DROP!" Callouts
         drawFloatingPopups(engine, w, h)

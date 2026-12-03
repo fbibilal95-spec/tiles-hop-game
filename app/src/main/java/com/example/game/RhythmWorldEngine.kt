@@ -58,6 +58,15 @@ class RhythmWorldEngine(
         private set
     var cameraShake: Float = 0f
         private set
+    var cameraShakeOffsetX: Float = 0f
+        private set
+    var cameraShakeOffsetY: Float = 0f
+        private set
+    var cameraShakeRollDeg: Float = 0f
+        private set
+    var cameraFovKick: Float = 0f
+        private set
+    private var shakeSeedPhase: Float = 0f
     var screenFlashAlpha: Float = 0f
         private set
     var screenFlashColor: Color = Color.Cyan
@@ -225,6 +234,10 @@ class RhythmWorldEngine(
         cameraX = 0f
         cameraZ = -6.8f
         cameraShake = 0f
+        cameraShakeOffsetX = 0f
+        cameraShakeOffsetY = 0f
+        cameraShakeRollDeg = 0f
+        cameraFovKick = 0f
         screenFlashAlpha = 0f
 
         tiles.clear()
@@ -320,13 +333,11 @@ class RhythmWorldEngine(
             }
         }
 
-        // Decay screen flash & camera shake
+        // Decay screen flash & multi-axis quadratic camera shake
         if (screenFlashAlpha > 0f) {
             screenFlashAlpha = (screenFlashAlpha - dt * 2.2f).coerceAtLeast(0f)
         }
-        if (cameraShake > 0f) {
-            cameraShake = (cameraShake - dt * 3.8f).coerceAtLeast(0f)
-        }
+        updateCameraShake(dt)
 
         when (phase) {
             GamePhase.MENU -> stepMenuDemo(dt)
@@ -388,12 +399,17 @@ class RhythmWorldEngine(
         isBuildUp = audioCoordinator.isBuildUpPhase
         hexagonRotation += dt * (0.45f + bassEnergy * 1.1f)
 
-        // Check for Beat Drop theme morph from audio engine
+        // Check for Beat Drop theme morph & heavy shockwave shake from audio engine
         val audioDrops = audioCoordinator.beatDropCounter
         if (audioDrops > lastAudioDropCount) {
             lastAudioDropCount = audioDrops
             cycleNextTheme(showDropBanner = true)
-            cameraShake = 0.45f
+            triggerCameraShake(trauma = 0.94f, fovKick = 0.9f)
+        } else if (audioCoordinator.isDropPhase && bassEnergy > 0.72f) {
+            // Subtle rhythmic bass rumble synced with heavy kicks during active Beat Drop
+            val bassKick = ((bassEnergy - 0.72f) / 0.28f).coerceIn(0f, 1f)
+            cameraShake = maxOf(cameraShake, 0.22f + bassKick * 0.2f)
+            cameraFovKick = maxOf(cameraFovKick, bassKick * 0.28f)
         }
 
         // Check for Endless Mega Mix song transition
@@ -522,6 +538,7 @@ class RhythmWorldEngine(
                 perfectHits++
                 audioCoordinator.triggerPerfectChime(combo)
                 spawnLandingParticles(tile.currentX, 0.1f, tile.z, isPerfect = true)
+                val isMilestone = combo % 25 == 0 && combo > 0
                 val comboLabel = if (combo >= 5) "x$combo" else null
                 popups.add(
                     FloatingPopup(
@@ -529,14 +546,19 @@ class RhythmWorldEngine(
                         subText = comboLabel,
                         color = activePalette.primaryNeon,
                         duration = 0.85f,
-                        isMajor = combo % 25 == 0 && combo > 0
+                        isMajor = isMilestone
                     )
                 )
-                if (combo % 25 == 0 && combo > 0) {
-                    cameraShake = 0.35f
+                if (isMilestone) {
+                    triggerCameraShake(trauma = 0.62f, fovKick = 0.55f)
+                } else if (tile.specialType == TileSpecialType.BONUS_DIAMOND || tile.specialType == TileSpecialType.SHIELD_HEART) {
+                    triggerCameraShake(trauma = 0.44f, fovKick = 0.35f)
+                } else {
+                    triggerCameraShake(trauma = 0.26f, fovKick = 0.18f)
                 }
             } else {
                 spawnLandingParticles(tile.currentX, 0.1f, tile.z, isPerfect = false)
+                triggerCameraShake(trauma = 0.16f, fovKick = 0.08f)
                 popups.add(
                     FloatingPopup(
                         text = "GOOD",
@@ -550,16 +572,18 @@ class RhythmWorldEngine(
             // Dynamic theme change every 35 tiles (in addition to Beat Drops)
             if (tilesLanded > 0 && tilesLanded % 35 == 0) {
                 cycleNextTheme(showDropBanner = false)
+                triggerCameraShake(trauma = 0.5f, fovKick = 0.4f)
             }
         } else {
-            // Missed the tile!
+            // Missed the tile / collision impact!
             if (isChillMode) {
-                // Endless Chill Mode: safe neon recovery bounce!
+                // Endless Chill Mode: safe neon recovery bounce with cushioned shake
                 combo = 0
                 targetBallX = tile.currentX
                 ballX = (ballX + tile.currentX) * 0.5f
                 tile.isHit = true
                 tile.rippleProgress = 0.01f
+                triggerCameraShake(trauma = 0.45f, fovKick = 0.3f)
                 screenFlashColor = Color(0xFF00FF9D)
                 screenFlashAlpha = 0.25f
                 popups.add(
@@ -571,16 +595,16 @@ class RhythmWorldEngine(
                     )
                 )
             } else if (hearts > 1) {
-                // Shield / Heart saves the player
+                // Shield / Heart collision impact saves the player
                 hearts--
                 combo = 0
                 targetBallX = tile.currentX
                 ballX = tile.currentX
                 tile.isHit = true
                 tile.rippleProgress = 0.01f
-                cameraShake = 0.55f
+                triggerCameraShake(trauma = 0.86f, fovKick = 0.65f)
                 screenFlashColor = Color(0xFFFF3366)
-                screenFlashAlpha = 0.35f
+                screenFlashAlpha = 0.38f
                 spawnLandingParticles(tile.currentX, 0.2f, tile.z, isPerfect = false)
                 popups.add(
                     FloatingPopup(
@@ -592,14 +616,14 @@ class RhythmWorldEngine(
                     )
                 )
             } else {
-                // Fall into neon abyss -> Game Over
+                // Heavy collision jolt & fall into neon abyss -> Game Over
                 hearts = 0
                 isFalling = true
                 fallTimer = 0f
                 ballFallVelocity = -3.5f
-                cameraShake = 0.6f
+                triggerCameraShake(trauma = 1.0f, fovKick = 0.75f)
                 screenFlashColor = Color(0xFFFF1E56)
-                screenFlashAlpha = 0.42f
+                screenFlashAlpha = 0.45f
             }
         }
     }
@@ -855,6 +879,35 @@ class RhythmWorldEngine(
             hasDraggedOnce = hasDraggedOnce,
             isDropFlashActive = screenFlashAlpha > 0.1f
         )
+    }
+
+    private fun triggerCameraShake(trauma: Float, fovKick: Float = 0f) {
+        cameraShake = (cameraShake + trauma).coerceIn(0f, 1f)
+        cameraFovKick = maxOf(cameraFovKick, fovKick).coerceIn(0f, 1f)
+        shakeSeedPhase += 1.37f
+    }
+
+    private fun updateCameraShake(dt: Float) {
+        if (cameraShake > 0f) {
+            cameraShake = (cameraShake - dt * 2.35f).coerceAtLeast(0f)
+        }
+        if (cameraFovKick > 0f) {
+            cameraFovKick = (cameraFovKick - dt * 4.2f).coerceAtLeast(0f)
+        }
+        val intensity = cameraShake * cameraShake
+        if (intensity > 0.001f) {
+            val t = worldTime + shakeSeedPhase
+            val noiseX = sin(t * 54f) * 0.65f + kotlin.math.cos(t * 91f) * 0.35f
+            val noiseY = kotlin.math.cos(t * 47f) * 0.65f + sin(t * 83f) * 0.35f
+            val noiseRoll = sin(t * 39f) * 0.7f + kotlin.math.cos(t * 71f) * 0.3f
+            cameraShakeOffsetX = noiseX * intensity * 26f
+            cameraShakeOffsetY = noiseY * intensity * 20f
+            cameraShakeRollDeg = noiseRoll * intensity * 2.4f
+        } else {
+            cameraShakeOffsetX = 0f
+            cameraShakeOffsetY = 0f
+            cameraShakeRollDeg = 0f
+        }
     }
 
     private fun smoothStep(t: Float): Float {
