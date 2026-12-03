@@ -30,14 +30,17 @@ import androidx.compose.material.icons.automirrored.filled.VolumeOff
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AllInclusive
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Diamond
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.PlayCircle
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.ShoppingBag
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material3.Icon
@@ -466,6 +469,8 @@ fun GameOverOverlay(
     highScore: Int,
     activePalette: NeonThemePalette,
     onInstantRetry: () -> Unit,
+    onWatchRewardedAd: () -> Unit,
+    onOpenShop: () -> Unit,
     onReturnToMenu: () -> Unit
 ) {
     Box(
@@ -486,7 +491,7 @@ fun GameOverOverlay(
         ) {
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
                     text = stringResource(R.string.game_over_title),
@@ -529,15 +534,38 @@ fun GameOverOverlay(
                         text = formatArcadeNumber(hud.score),
                         fontFamily = OrbitronFontFamily,
                         fontWeight = FontWeight.ExtraBold,
-                        fontSize = 42.sp,
+                        fontSize = 40.sp,
                         color = activePalette.primaryNeon,
                         modifier = Modifier.testTag("gameover_score_text")
                     )
-                    Text(
-                        text = "${stringResource(R.string.label_high_score)}: ${formatArcadeNumber(maxOf(highScore, hud.score))}",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = NeonGold
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = "${stringResource(R.string.label_high_score)}: ${formatArcadeNumber(maxOf(highScore, hud.score))}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = NeonGold
+                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(3.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Diamond,
+                                contentDescription = null,
+                                tint = NeonCyan,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = "+${hud.earnedGemsThisRun}",
+                                fontFamily = OrbitronFontFamily,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = 12.sp,
+                                color = NeonCyan
+                            )
+                        }
+                    }
                 }
 
                 // 3-Metric Summary Row (Max Combo, Survival Time, Perfect Hits)
@@ -568,7 +596,14 @@ fun GameOverOverlay(
                     )
                 }
 
-                Spacer(modifier = Modifier.height(4.dp))
+                // Rewarded Ad Button (+100 Bonus Gems)
+                SecondaryNeonActionButton(
+                    text = stringResource(R.string.gameover_watch_ad_revive),
+                    icon = Icons.Filled.PlayCircle,
+                    accent = NeonEmerald,
+                    tag = "gameover_watch_ad_button",
+                    onClick = onWatchRewardedAd
+                )
 
                 // One-Tap Instant Retry Button
                 PrimaryNeonActionButton(
@@ -581,14 +616,28 @@ fun GameOverOverlay(
                     onClick = onInstantRetry
                 )
 
-                // Return to Main Menu Button
-                SecondaryNeonActionButton(
-                    text = stringResource(R.string.btn_main_menu),
-                    icon = Icons.Filled.Home,
-                    accent = Color(0xBBFFFFFF),
-                    tag = "main_menu_button",
-                    onClick = onReturnToMenu
-                )
+                // VIP Shop + Main Menu Row
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    SecondaryNeonActionButton(
+                        modifier = Modifier.weight(1f),
+                        text = stringResource(R.string.btn_open_shop),
+                        icon = Icons.Filled.ShoppingBag,
+                        accent = NeonGold,
+                        tag = "gameover_shop_button",
+                        onClick = onOpenShop
+                    )
+                    SecondaryNeonActionButton(
+                        modifier = Modifier.weight(1f),
+                        text = stringResource(R.string.btn_main_menu),
+                        icon = Icons.Filled.Home,
+                        accent = Color(0xBBFFFFFF),
+                        tag = "main_menu_button",
+                        onClick = onReturnToMenu
+                    )
+                }
             }
         }
     }

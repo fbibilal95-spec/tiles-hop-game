@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -28,6 +31,7 @@ import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.LayoutDirection
@@ -35,9 +39,20 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.data.BallSkin
+import com.example.data.WorldSkin
 import com.example.game.GamePhase
 import com.example.ui.renderer.Neon3DRenderer
 import com.example.viewmodel.NeonRhythmViewModel
+
+private fun Context.findActivity(): Activity? {
+    var ctx: Context? = this
+    while (ctx is ContextWrapper) {
+        if (ctx is Activity) return ctx
+        ctx = ctx.baseContext
+    }
+    return null
+}
 
 @Composable
 fun NeonRhythmScreen(
@@ -47,13 +62,13 @@ fun NeonRhythmScreen(
     val engine = viewModel.worldEngine
     val renderer = remember { Neon3DRenderer() }
     val focusRequester = remember { FocusRequester() }
+    val context = LocalContext.current
+    val hostActivity = remember(context) { context.findActivity() }
 
-    // Frame tick trigger strictly for the 60 FPS Canvas draw scope
     var frameTick by remember { mutableLongStateOf(0L) }
     var leftKeyHeld by remember { mutableStateOf(false) }
     var rightKeyHeld by remember { mutableStateOf(false) }
 
-    // Zero-permission SAF Audio File Picker (MP3 / WAV / audio/*)
     val audioPickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -62,7 +77,6 @@ fun NeonRhythmScreen(
         }
     }
 
-    // Lifecycle observer: pause music & game when app goes to background
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
@@ -76,17 +90,19 @@ fun NeonRhythmScreen(
         }
     }
 
-    // Handle Android Back button cleanly in all non-menu game states
-    BackHandler(enabled = uiState.hud.phase != GamePhase.MENU) {
-        when (uiState.hud.phase) {
-            GamePhase.PLAYING -> viewModel.pauseGame()
-            GamePhase.PAUSED -> viewModel.resumeGame()
-            GamePhase.GAME_OVER -> viewModel.returnToMenu()
-            GamePhase.MENU -> Unit
+    // Handle Android Back button cleanly across modals and gameplay states
+    val handleBack = uiState.isShopOpen || uiState.isDiagnosticsOpen || uiState.hud.phase != GamePhase.MENU
+    BackHandler(enabled = handleBack) {
+        when {
+            uiState.isShopOpen -> viewModel.closeShop()
+            uiState.isDiagnosticsOpen -> viewModel.closeDiagnostics()
+            uiState.hud.phase == GamePhase.PLAYING -> viewModel.pauseGame()
+            uiState.hud.phase == GamePhase.PAUSED -> viewModel.resumeGame()
+            uiState.hud.phase == GamePhase.GAME_OVER -> viewModel.returnToMenu()
+            else -> Unit
         }
     }
 
-    // Request keyboard focus when entering PLAYING so arrow keys work on desktop/emulator
     LaunchedEffect(uiState.hud.phase) {
         if (uiState.hud.phase == GamePhase.PLAYING) {
             try {
@@ -97,19 +113,20 @@ fun NeonRhythmScreen(
         }
     }
 
-    // Smooth 60 FPS VSync Choreographer Frame Loop
+    // Smooth 60 FPS VSync Choreographer Frame Loop + periodic 1Hz performance telemetry report
     LaunchedEffect(Unit) {
         var lastFrameNanos = 0L
         var hudSyncCounter = 0
+        var telemetrySyncCounter = 0
         while (true) {
             withFrameNanos { nowNanos ->
                 val dt = if (lastFrameNanos == 0L) 1f / 60f
-                else ((nowNanos - lastFrameNanos) / 1_000_000_000.0f).coerceIn(0.001f, 0.05f)
+                else ((nowNanos - lastFrameNanos) / 1_000_000_000.0f).coerceIn(0.001f, 0.2f)
                 lastFrameNanos = nowNanos
 
                 val keyDir = (if (rightKeyHeld) 1f else 0f) + (if (leftKeyHeld) -1f else 0f)
                 if (keyDir != 0f) {
-                    engine.onKeyboardSteer(keyDir, dt)
+                    engine.onKeyboardSteer(keyDir, dt.coerceAtMost(0.05f))
                 }
 
                 engine.stepFrame(dt)
@@ -119,6 +136,12 @@ fun NeonRhythmScreen(
                 if (hudSyncCounter >= 3) {
                     hudSyncCounter = 0
                     viewModel.syncHudFromEngine()
+                }
+
+                telemetrySyncCounter++
+                if (telemetrySyncCounter >= 60) {
+                    telemetrySyncCounter = 0
+                    viewModel.reportRuntimeMetrics()
                 }
             }
         }
@@ -159,7 +182,7 @@ fun NeonRhythmScreen(
                     }
                 }
         ) {
-            // Live 60 FPS 3D Neon World Canvas with immediate zero-slop touch drag control
+            // Live 60 FPS Memory-Optimized 3D Neon World Canvas
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
@@ -184,7 +207,6 @@ fun NeonRhythmScreen(
                         }
                     }
             ) {
-                // Read frameTick inside draw lambda to drive 60 FPS Canvas invalidation cleanly
                 val unusedTick = frameTick
                 if (unusedTick >= 0L) {
                     with(renderer) {
@@ -207,6 +229,8 @@ fun NeonRhythmScreen(
                             audioPickerLauncher.launch(arrayOf("audio/*"))
                         },
                         onToggleCustomLoop = viewModel::toggleCustomLoop,
+                        onOpenShop = viewModel::openShop,
+                        onOpenDiagnostics = viewModel::openDiagnostics,
                         onStartGame = viewModel::startGame
                     )
                 }
@@ -249,9 +273,61 @@ fun NeonRhythmScreen(
                         highScore = uiState.savedStats.highScore,
                         activePalette = engine.activePalette,
                         onInstantRetry = viewModel::startGame,
+                        onWatchRewardedAd = {
+                            hostActivity?.let { act ->
+                                viewModel.watchRewardedAdForGems(
+                                    activity = act,
+                                    rewardAmount = 100,
+                                    source = "game_over"
+                                )
+                            }
+                        },
+                        onOpenShop = viewModel::openShop,
                         onReturnToMenu = viewModel::returnToMenu
                     )
                 }
+            }
+
+            // VIP Neon Shop Modal
+            if (uiState.isShopOpen) {
+                ShopOverlay(
+                    neonGems = uiState.savedStats.neonGems,
+                    ownedItemIds = uiState.savedStats.ownedItemIds,
+                    equippedBallSkin = BallSkin.fromId(uiState.savedStats.equippedBallSkinId),
+                    equippedWorldSkin = WorldSkin.fromId(uiState.savedStats.equippedWorldSkinId),
+                    billingState = uiState.billingState,
+                    adState = uiState.rewardedAdState,
+                    shopFeedback = uiState.shopFeedback,
+                    activePalette = engine.activePalette,
+                    onClose = viewModel::closeShop,
+                    onWatchRewardedAd = {
+                        hostActivity?.let { act ->
+                            viewModel.watchRewardedAdForGems(
+                                activity = act,
+                                rewardAmount = 150,
+                                source = "vip_shop"
+                            )
+                        }
+                    },
+                    onRestorePurchases = viewModel::restorePurchases,
+                    onBuyPlayProduct = { sku ->
+                        hostActivity?.let { act ->
+                            viewModel.purchaseVipProduct(act, sku)
+                        }
+                    },
+                    onUnlockWithGems = viewModel::unlockItemWithGems,
+                    onEquipBall = viewModel::equipBallSkin,
+                    onEquipWorld = viewModel::equipWorldSkin
+                )
+            }
+
+            // Analytics & Diagnostics Modal
+            if (uiState.isDiagnosticsOpen) {
+                DiagnosticsOverlay(
+                    telemetry = uiState.telemetry,
+                    onClearLogs = viewModel::clearDiagnosticsLogs,
+                    onClose = viewModel::closeDiagnostics
+                )
             }
         }
     }

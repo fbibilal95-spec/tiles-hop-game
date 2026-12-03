@@ -2,20 +2,23 @@ package com.example.game
 
 import androidx.compose.ui.graphics.Color
 import com.example.audio.RhythmAudioCoordinator
+import com.example.data.BallSkin
 import com.example.data.CustomSongMetadata
 import com.example.data.DifficultyMode
 import com.example.data.NeonThemePalette
 import com.example.data.SongTrack
+import com.example.data.WorldSkin
 import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.sin
 import kotlin.random.Random
 
 /**
- * 60 FPS 3D Neon Rhythm simulation engine.
- * Handles beat-synchronized jumping, procedural infinite tile generation, moving tiles,
- * shockwaves, particle bursts, comet trail, dynamic theme morphing, and fair landing judgment.
+ * Memory-optimized 60 FPS 3D Neon Rhythm simulation engine.
+ * Uses pre-allocated ring buffers for comet trail and fixed object pools for 3D particles
+ * to minimize GC churn and sustain smooth 60 FPS performance.
  */
 class RhythmWorldEngine(
     private val audioCoordinator: RhythmAudioCoordinator
@@ -28,15 +31,21 @@ class RhythmWorldEngine(
         const val VISIBLE_TILES_AHEAD = 22
         const val PALM_SPACING = 11.5f
         const val PALM_COUNT_PER_SIDE = 14
+        const val TRAIL_CAPACITY = 26
+        const val PARTICLE_POOL_SIZE = 140
     }
 
-    // Active game configuration
+    // Active game configuration & VIP skins
     var phase: GamePhase = GamePhase.MENU
         private set
     private var selectedTrack: SongTrack = SongTrack.ENDLESS_MEGA_MIX
     private var customSongMeta: CustomSongMetadata? = null
     private var difficulty: DifficultyMode = DifficultyMode.ENDLESS_HEARTS
     private var isChillMode: Boolean = false
+    var equippedBallSkin: BallSkin = BallSkin.NEON_CLASSIC
+        private set
+    var equippedWorldSkin: WorldSkin = WorldSkin.DYNAMIC_SYNTHWAVE
+        private set
 
     // Ball & camera state (read directly by 3D renderer each frame)
     var ballX: Float = 0f
@@ -90,13 +99,28 @@ class RhythmWorldEngine(
     var activePalette: NeonThemePalette = NeonThemePalette.ELECTRIC_BLUE
         private set
 
-    // World object pools (mutated in-place for zero GC stutter at 60 FPS)
+    // Zero-allocation fixed pools & ring buffers for ultra-low memory churn
     val tiles = ArrayList<NeonTile>(36)
-    val trail = ArrayList<TrailPoint>(32)
-    val particles = ArrayList<Particle3D>(160)
+    val trailRing = Array(TRAIL_CAPACITY) { TrailPoint() }
+    var trailHead: Int = 0
+        private set
+    var trailCount: Int = 0
+        private set
+
+    val particlePool = Array(PARTICLE_POOL_SIZE) { Particle3D() }
+    private var particleCursor: Int = 0
+
     val popups = ArrayList<FloatingPopup>(8)
     val palmTrees = ArrayList<NeonPalmTree>(PALM_COUNT_PER_SIDE * 2)
     val stars = ArrayList<StarPoint>(72)
+
+    // Live frame performance telemetry
+    var currentFps: Int = 60
+        private set
+    var droppedFramesCount: Int = 0
+        private set
+    private var fpsAccumSec: Float = 0f
+    private var fpsFrames: Int = 0
 
     // Scoring & progression counters
     var score: Int = 0
@@ -117,6 +141,8 @@ class RhythmWorldEngine(
         private set
     var hasDraggedOnce: Boolean = false
         private set
+    var earnedGemsThisRun: Int = 0
+        private set
 
     private var nextTileBeatIndex: Int = 0
     private var lastEvaluatedBeat: Int = 0
@@ -129,12 +155,26 @@ class RhythmWorldEngine(
     private var zigzagDir: Float = 1f
     private val rng = Random(System.currentTimeMillis())
 
-    // Callback when a run ends so ViewModel can persist high score immediately
-    var onGameOver: ((score: Int, maxCombo: Int, survivalSeconds: Int, perfectHits: Int) -> Unit)? = null
+    // Callbacks for ViewModel persistence & analytics telemetry
+    var onGameOver: ((score: Int, maxCombo: Int, survivalSeconds: Int, perfectHits: Int, earnedGems: Int) -> Unit)? = null
+    var onBeatDropEvent: ((themeName: String) -> Unit)? = null
+    var onComboMilestone: ((combo: Int) -> Unit)? = null
 
     init {
         initStars()
         resetWorldForDemo()
+    }
+
+    fun applyCosmetics(ballSkin: BallSkin, worldSkin: WorldSkin) {
+        equippedBallSkin = ballSkin
+        equippedWorldSkin = worldSkin
+        val lockedPalette = worldSkin.palette
+        if (lockedPalette != null) {
+            activePalette = lockedPalette
+            themeLerp = 1f
+        } else {
+            activePalette = NeonThemePalette.allThemes[currentThemeIdx % NeonThemePalette.allThemes.size]
+        }
     }
 
     private fun initStars() {
@@ -181,6 +221,15 @@ class RhythmWorldEngine(
         }
     }
 
+    private fun clearPools() {
+        trailHead = 0
+        trailCount = 0
+        for (i in 0 until PARTICLE_POOL_SIZE) {
+            particlePool[i].active = false
+        }
+        popups.clear()
+    }
+
     fun resetWorldForDemo() {
         phase = GamePhase.MENU
         isFalling = false
@@ -192,15 +241,14 @@ class RhythmWorldEngine(
         cameraZ = -6.8f
         demoBeatPos = 0.0
         tiles.clear()
-        trail.clear()
-        particles.clear()
-        popups.clear()
+        clearPools()
         nextTileBeatIndex = 0
         lastEvaluatedBeat = 0
         lastGeneratedX = 0f
         patternStepsRemaining = 0
         initPalms(-4f)
         ensureTilesAhead(0)
+        equippedWorldSkin.palette?.let { activePalette = it }
     }
 
     fun startNewRun(
@@ -220,6 +268,7 @@ class RhythmWorldEngine(
         maxCombo = 0
         perfectHits = 0
         tilesLanded = 0
+        earnedGemsThisRun = 0
         maxHearts = difficultyMode.startingHearts.coerceAtLeast(1)
         hearts = maxHearts
         survivalSecondsFloat = 0f
@@ -241,9 +290,7 @@ class RhythmWorldEngine(
         screenFlashAlpha = 0f
 
         tiles.clear()
-        trail.clear()
-        particles.clear()
-        popups.clear()
+        clearPools()
         nextTileBeatIndex = 0
         lastEvaluatedBeat = 0
         lastGeneratedX = 0f
@@ -254,11 +301,10 @@ class RhythmWorldEngine(
         currentThemeIdx = track.initialThemeIndex % NeonThemePalette.allThemes.size
         targetThemeIdx = currentThemeIdx
         themeLerp = 1f
-        activePalette = NeonThemePalette.allThemes[currentThemeIdx]
+        activePalette = equippedWorldSkin.palette ?: NeonThemePalette.allThemes[currentThemeIdx]
 
         initPalms(-4f)
         ensureTilesAhead(0)
-        // Mark starter beat 0 tile as landed
         tiles.firstOrNull()?.let {
             it.isHit = true
             it.pressDepth = 0.15f
@@ -293,19 +339,12 @@ class RhythmWorldEngine(
         isChillMode = enabled
     }
 
-    /**
-     * Smooth horizontal touch drag delta in normalized screen width fraction (-1..1).
-     */
     fun onHorizontalDrag(normalizedDeltaX: Float) {
         if (phase != GamePhase.PLAYING || isFalling) return
         hasDraggedOnce = true
-        // Sensitivity tuned for single-thumb portrait play across full track width
         targetBallX = (targetBallX + normalizedDeltaX * 6.4f).coerceIn(-LANE_LIMIT - 0.55f, LANE_LIMIT + 0.55f)
     }
 
-    /**
-     * Keyboard arrow / emulator support (direction: -1 left, +1 right).
-     */
     fun onKeyboardSteer(direction: Float, deltaSec: Float) {
         if (phase != GamePhase.PLAYING || isFalling) return
         hasDraggedOnce = true
@@ -313,6 +352,18 @@ class RhythmWorldEngine(
     }
 
     fun stepFrame(deltaSecRaw: Float) {
+        // Track real FPS & jank frames before clamping dt
+        if (deltaSecRaw > 0.032f && phase == GamePhase.PLAYING) {
+            droppedFramesCount++
+        }
+        fpsAccumSec += deltaSecRaw.coerceIn(0.001f, 0.25f)
+        fpsFrames++
+        if (fpsAccumSec >= 0.5f) {
+            currentFps = (fpsFrames / fpsAccumSec).toInt().coerceIn(1, 120)
+            fpsAccumSec = 0f
+            fpsFrames = 0
+        }
+
         val dt = deltaSecRaw.coerceIn(0.001f, 0.05f)
         worldTime += dt
 
@@ -320,8 +371,8 @@ class RhythmWorldEngine(
             return
         }
 
-        // Update smooth theme color morphing
-        if (themeLerp < 1f) {
+        // Update smooth theme color morphing (when using Dynamic Synthwave world)
+        if (equippedWorldSkin.palette == null && themeLerp < 1f) {
             themeLerp = (themeLerp + dt * 0.78f).coerceAtMost(1f)
             activePalette = NeonThemePalette.lerpPalette(
                 NeonThemePalette.allThemes[currentThemeIdx],
@@ -333,7 +384,6 @@ class RhythmWorldEngine(
             }
         }
 
-        // Decay screen flash & multi-axis quadratic camera shake
         if (screenFlashAlpha > 0f) {
             screenFlashAlpha = (screenFlashAlpha - dt * 2.2f).coerceAtLeast(0f)
         }
@@ -353,16 +403,14 @@ class RhythmWorldEngine(
     }
 
     private fun stepMenuDemo(dt: Float) {
-        // Gentle idle synthwave animation behind the Start Menu
         demoBeatPos += dt * 2.05
         val beatFloor = floor(demoBeatPos).toInt()
         val beatFrac = (demoBeatPos - beatFloor).toFloat()
 
         ensureTilesAhead(beatFloor)
 
-        // Auto-pilot ball smoothly between tiles
-        val currentTile = tiles.firstOrNull { it.beatIndex == beatFloor }
-        val nextTile = tiles.firstOrNull { it.beatIndex == beatFloor + 1 }
+        val currentTile = findTileByBeat(beatFloor)
+        val nextTile = findTileByBeat(beatFloor + 1)
         val fromX = currentTile?.currentX ?: 0f
         val toX = nextTile?.currentX ?: fromX
         ballX = fromX + (toX - fromX) * smoothStep(beatFrac)
@@ -399,20 +447,18 @@ class RhythmWorldEngine(
         isBuildUp = audioCoordinator.isBuildUpPhase
         hexagonRotation += dt * (0.45f + bassEnergy * 1.1f)
 
-        // Check for Beat Drop theme morph & heavy shockwave shake from audio engine
         val audioDrops = audioCoordinator.beatDropCounter
         if (audioDrops > lastAudioDropCount) {
             lastAudioDropCount = audioDrops
             cycleNextTheme(showDropBanner = true)
             triggerCameraShake(trauma = 0.94f, fovKick = 0.9f)
+            onBeatDropEvent?.invoke(activePalette.nameArabic)
         } else if (audioCoordinator.isDropPhase && bassEnergy > 0.72f) {
-            // Subtle rhythmic bass rumble synced with heavy kicks during active Beat Drop
             val bassKick = ((bassEnergy - 0.72f) / 0.28f).coerceIn(0f, 1f)
             cameraShake = maxOf(cameraShake, 0.22f + bassKick * 0.2f)
             cameraFovKick = maxOf(cameraFovKick, bassKick * 0.28f)
         }
 
-        // Check for Endless Mega Mix song transition
         if (selectedTrack.isEndlessMix) {
             val currentBuiltIn = audioCoordinator.activeBuiltInTrack
             if (currentBuiltIn != lastMixTrack) {
@@ -440,14 +486,13 @@ class RhythmWorldEngine(
             if (fallTimer >= 0.58f) {
                 phase = GamePhase.GAME_OVER
                 audioCoordinator.setPaused(true)
-                onGameOver?.invoke(score, maxCombo, survivalSecondsFloat.toInt(), perfectHits)
+                earnedGemsThisRun = (score / 120 + perfectHits / 3).coerceIn(5, 250)
+                onGameOver?.invoke(score, maxCombo, survivalSecondsFloat.toInt(), perfectHits, earnedGemsThisRun)
             }
             return
         }
 
         survivalSecondsFloat += dt
-
-        // Smooth responsive horizontal interpolation
         ballX += (targetBallX - ballX) * (dt * 24f).coerceAtMost(1f)
 
         val currentBeat = audioCoordinator.currentBeatPosition
@@ -459,7 +504,6 @@ class RhythmWorldEngine(
         ballZ = currentBeat.toFloat() * TILE_SPACING
         ballY = sin(beatFrac * PI).toFloat() * JUMP_HEIGHT
 
-        // Evaluate landing on every integer beat crossing!
         if (beatFloor > lastEvaluatedBeat) {
             for (b in (lastEvaluatedBeat + 1)..beatFloor) {
                 evaluateTileLanding(b)
@@ -481,8 +525,16 @@ class RhythmWorldEngine(
         hexagonRotation += dt * 0.15f
     }
 
+    private fun findTileByBeat(beatIndex: Int): NeonTile? {
+        for (i in 0 until tiles.size) {
+            val t = tiles[i]
+            if (t.beatIndex == beatIndex) return t
+        }
+        return null
+    }
+
     private fun evaluateTileLanding(beatIndex: Int) {
-        val tile = tiles.firstOrNull { it.beatIndex == beatIndex } ?: return
+        val tile = findTileByBeat(beatIndex) ?: return
         val dx = abs(ballX - tile.currentX)
         val perfectRadius = tile.halfWidth * 0.42f
         val hitRadius = tile.halfWidth * 1.12f
@@ -551,6 +603,7 @@ class RhythmWorldEngine(
                 )
                 if (isMilestone) {
                     triggerCameraShake(trauma = 0.62f, fovKick = 0.55f)
+                    onComboMilestone?.invoke(combo)
                 } else if (tile.specialType == TileSpecialType.BONUS_DIAMOND || tile.specialType == TileSpecialType.SHIELD_HEART) {
                     triggerCameraShake(trauma = 0.44f, fovKick = 0.35f)
                 } else {
@@ -569,15 +622,12 @@ class RhythmWorldEngine(
                 )
             }
 
-            // Dynamic theme change every 35 tiles (in addition to Beat Drops)
             if (tilesLanded > 0 && tilesLanded % 35 == 0) {
                 cycleNextTheme(showDropBanner = false)
                 triggerCameraShake(trauma = 0.5f, fovKick = 0.4f)
             }
         } else {
-            // Missed the tile / collision impact!
             if (isChillMode) {
-                // Endless Chill Mode: safe neon recovery bounce with cushioned shake
                 combo = 0
                 targetBallX = tile.currentX
                 ballX = (ballX + tile.currentX) * 0.5f
@@ -595,7 +645,6 @@ class RhythmWorldEngine(
                     )
                 )
             } else if (hearts > 1) {
-                // Shield / Heart collision impact saves the player
                 hearts--
                 combo = 0
                 targetBallX = tile.currentX
@@ -616,7 +665,6 @@ class RhythmWorldEngine(
                     )
                 )
             } else {
-                // Heavy collision jolt & fall into neon abyss -> Game Over
                 hearts = 0
                 isFalling = true
                 fallTimer = 0f
@@ -629,19 +677,28 @@ class RhythmWorldEngine(
     }
 
     private fun cycleNextTheme(showDropBanner: Boolean) {
-        val count = NeonThemePalette.allThemes.size
-        currentThemeIdx = targetThemeIdx
-        targetThemeIdx = (targetThemeIdx + 1) % count
-        themeLerp = 0f
-        screenFlashColor = NeonThemePalette.allThemes[targetThemeIdx].primaryNeon
-        screenFlashAlpha = if (showDropBanner) 0.32f else 0.18f
+        if (equippedWorldSkin.palette == null) {
+            val count = NeonThemePalette.allThemes.size
+            currentThemeIdx = targetThemeIdx
+            targetThemeIdx = (targetThemeIdx + 1) % count
+            themeLerp = 0f
+            screenFlashColor = NeonThemePalette.allThemes[targetThemeIdx].primaryNeon
+        } else {
+            screenFlashColor = activePalette.primaryNeon
+        }
+        screenFlashAlpha = if (showDropBanner) 0.34f else 0.18f
 
         if (showDropBanner && phase == GamePhase.PLAYING) {
+            val bannerTheme = if (equippedWorldSkin.palette != null) {
+                activePalette
+            } else {
+                NeonThemePalette.allThemes[targetThemeIdx]
+            }
             popups.add(
                 FloatingPopup(
                     text = "BEAT DROP!",
-                    subText = NeonThemePalette.allThemes[targetThemeIdx].nameArabic,
-                    color = NeonThemePalette.allThemes[targetThemeIdx].primaryNeon,
+                    subText = bannerTheme.nameArabic,
+                    color = bannerTheme.primaryNeon,
                     duration = 1.35f,
                     isMajor = true
                 )
@@ -661,7 +718,6 @@ class RhythmWorldEngine(
         val baseHalfWidth = 1.08f * difficulty.tileWidthMultiplier
         val tileLength = 2.55f
 
-        // First 3 tiles centered and generous for clean start
         if (beatIndex <= 2) {
             lastGeneratedX = 0f
             return NeonTile(
@@ -684,12 +740,8 @@ class RhythmWorldEngine(
 
         val dropBoost = if (audioCoordinator.isDropPhase) 1.28f else 1.0f
         val nextX = when (patternType) {
-            0 -> {
-                // Smooth musical sine wave
-                (sin(beatIndex * 0.55f) * 2.05f * dropBoost).coerceIn(-LANE_LIMIT, LANE_LIMIT)
-            }
+            0 -> (sin(beatIndex * 0.55f) * 2.05f * dropBoost).coerceIn(-LANE_LIMIT, LANE_LIMIT)
             1 -> {
-                // Rhythmic zigzag hops
                 val step = (1.15f + rng.nextFloat() * 0.75f) * dropBoost
                 val candidate = lastGeneratedX + zigzagDir * step
                 if (abs(candidate) > LANE_LIMIT) {
@@ -700,19 +752,16 @@ class RhythmWorldEngine(
                 }
             }
             2 -> {
-                // Dramatic Beat Drop alternating lanes
                 val target = if (beatIndex % 2 == 0) 1.75f else -1.75f
                 (target * (0.75f + rng.nextFloat() * 0.35f)).coerceIn(-LANE_LIMIT, LANE_LIMIT)
             }
             else -> {
-                // Controlled random drift within reachable horizontal jump distance
                 val delta = (rng.nextFloat() * 2f - 1f) * 1.85f * dropBoost
                 (lastGeneratedX + delta).coerceIn(-LANE_LIMIT, LANE_LIMIT)
             }
         }
         lastGeneratedX = nextX
 
-        // Decide special tile flavor
         var specialType = TileSpecialType.STANDARD
         var moveAmp = 0f
         var moveSpd = 0f
@@ -751,15 +800,12 @@ class RhythmWorldEngine(
     private fun updateTilesAnimation(dt: Float) {
         for (i in 0 until tiles.size) {
             val t = tiles[i]
-            // Oscillate moving tiles smoothly
             if (t.specialType == TileSpecialType.MOVING && !t.isHit) {
                 t.currentX = t.baseX + sin(worldTime * t.moveSpeed + t.movePhase) * t.moveAmplitude
             }
-            // Spring-return press depression after landing
             if (t.pressDepth > 0.001f) {
                 t.pressDepth = (t.pressDepth - dt * 1.55f).coerceAtLeast(0f)
             }
-            // Expand shockwave ripple
             if (t.rippleProgress >= 0f) {
                 t.rippleProgress += dt * 2.15f
                 if (t.rippleProgress >= 1f) {
@@ -770,63 +816,68 @@ class RhythmWorldEngine(
     }
 
     private fun pruneOldTiles(currentBeat: Int) {
-        while (tiles.isNotEmpty() && tiles.first().beatIndex < currentBeat - 3) {
+        while (tiles.isNotEmpty() && tiles[0].beatIndex < currentBeat - 3) {
             tiles.removeAt(0)
         }
     }
 
+    /** Zero-allocation ring buffer append for the comet trail. */
     private fun appendTrailPoint() {
-        trail.add(TrailPoint(ballX, ballY + BALL_RADIUS * 0.5f, ballZ, 1f))
-        if (trail.size > 26) {
-            trail.removeAt(0)
-        }
-        val count = trail.size
-        for (i in 0 until count) {
-            trail[i].alpha = (i + 1).toFloat() / count.toFloat()
+        val slot = trailRing[trailHead]
+        slot.x = ballX
+        slot.y = ballY + BALL_RADIUS * 0.5f
+        slot.z = ballZ
+        trailHead = (trailHead + 1) % TRAIL_CAPACITY
+        if (trailCount < TRAIL_CAPACITY) trailCount++
+
+        val startIdx = if (trailCount < TRAIL_CAPACITY) 0 else trailHead
+        val invCount = 1f / trailCount.toFloat()
+        for (i in 0 until trailCount) {
+            val idx = (startIdx + i) % TRAIL_CAPACITY
+            trailRing[idx].alpha = (i + 1) * invCount
         }
     }
 
+    /** Zero-allocation particle burst using the fixed-capacity particlePool. */
     private fun spawnLandingParticles(x: Float, y: Float, z: Float, isPerfect: Boolean) {
-        val count = if (isPerfect) 28 else 14
-        val mainColor = if (isPerfect) activePalette.primaryNeon else activePalette.secondaryNeon
-        val altColor = activePalette.accentGlow
+        val count = if (isPerfect) 26 else 12
+        val skinGlow = equippedBallSkin.glowColor
+        val mainColor = skinGlow ?: if (isPerfect) activePalette.primaryNeon else activePalette.secondaryNeon
+        val altColor = equippedBallSkin.rimColor ?: activePalette.accentGlow
 
         repeat(count) { idx ->
-            if (particles.size >= 150) particles.removeAt(0)
+            val p = particlePool[particleCursor]
+            particleCursor = (particleCursor + 1) % PARTICLE_POOL_SIZE
             val angle = (idx.toFloat() / count) * 2f * PI.toFloat() + rng.nextFloat() * 0.3f
             val speed = (if (isPerfect) 3.4f else 2.2f) + rng.nextFloat() * 3.8f
-            particles.add(
-                Particle3D(
-                    x = x + (rng.nextFloat() - 0.5f) * 0.4f,
-                    y = y + 0.1f,
-                    z = z + (rng.nextFloat() - 0.5f) * 0.4f,
-                    vx = kotlin.math.cos(angle) * speed,
-                    vy = 2.8f + rng.nextFloat() * (if (isPerfect) 5.5f else 3.2f),
-                    vz = sin(angle) * speed,
-                    life = 0f,
-                    maxLife = 0.42f + rng.nextFloat() * 0.35f,
-                    size = if (isPerfect) 0.16f + rng.nextFloat() * 0.12f else 0.11f + rng.nextFloat() * 0.08f,
-                    color = if (idx % 3 == 0) altColor else mainColor,
-                    isDiamond = isPerfect && idx % 2 == 0
-                )
-            )
+            p.active = true
+            p.x = x + (rng.nextFloat() - 0.5f) * 0.4f
+            p.y = y + 0.1f
+            p.z = z + (rng.nextFloat() - 0.5f) * 0.4f
+            p.vx = cos(angle) * speed
+            p.vy = 2.8f + rng.nextFloat() * (if (isPerfect) 5.5f else 3.2f)
+            p.vz = sin(angle) * speed
+            p.life = 0f
+            p.maxLife = 0.42f + rng.nextFloat() * 0.35f
+            p.size = if (isPerfect) 0.16f + rng.nextFloat() * 0.12f else 0.11f + rng.nextFloat() * 0.08f
+            p.color = if (idx % 3 == 0) altColor else mainColor
+            p.isDiamond = isPerfect && idx % 2 == 0
         }
     }
 
     private fun updateParticles(dt: Float) {
-        var i = particles.size - 1
-        while (i >= 0) {
-            val p = particles[i]
+        for (i in 0 until PARTICLE_POOL_SIZE) {
+            val p = particlePool[i]
+            if (!p.active) continue
             p.life += dt
             if (p.life >= p.maxLife) {
-                particles.removeAt(i)
+                p.active = false
             } else {
                 p.x += p.vx * dt
                 p.y += p.vy * dt
                 p.z += p.vz * dt
                 p.vy -= 13.5f * dt
             }
-            i--
         }
     }
 
@@ -877,7 +928,8 @@ class RhythmWorldEngine(
             currentThemeName = activePalette.nameArabic,
             isNewHighScore = isNewHighScore,
             hasDraggedOnce = hasDraggedOnce,
-            isDropFlashActive = screenFlashAlpha > 0.1f
+            isDropFlashActive = screenFlashAlpha > 0.1f,
+            earnedGemsThisRun = earnedGemsThisRun
         )
     }
 
@@ -897,9 +949,9 @@ class RhythmWorldEngine(
         val intensity = cameraShake * cameraShake
         if (intensity > 0.001f) {
             val t = worldTime + shakeSeedPhase
-            val noiseX = sin(t * 54f) * 0.65f + kotlin.math.cos(t * 91f) * 0.35f
-            val noiseY = kotlin.math.cos(t * 47f) * 0.65f + sin(t * 83f) * 0.35f
-            val noiseRoll = sin(t * 39f) * 0.7f + kotlin.math.cos(t * 71f) * 0.3f
+            val noiseX = sin(t * 54f) * 0.65f + cos(t * 91f) * 0.35f
+            val noiseY = cos(t * 47f) * 0.65f + sin(t * 83f) * 0.35f
+            val noiseRoll = sin(t * 39f) * 0.7f + cos(t * 71f) * 0.3f
             cameraShakeOffsetX = noiseX * intensity * 26f
             cameraShakeOffsetY = noiseY * intensity * 20f
             cameraShakeRollDeg = noiseRoll * intensity * 2.4f

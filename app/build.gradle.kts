@@ -20,6 +20,13 @@ android {
     versionName = "1.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+
+    val admobAppId = System.getenv("ADMOB_APP_ID")
+      ?: "ca-app-pub-3940256099942544~3347511713"
+    val admobRewardedId = System.getenv("ADMOB_REWARDED_AD_UNIT_ID")
+      ?: "ca-app-pub-3940256099942544/5224354917"
+    manifestPlaceholders["ADMOB_APP_ID"] = admobAppId
+    buildConfigField("String", "ADMOB_REWARDED_AD_UNIT_ID", "\"$admobRewardedId\"")
   }
 
   // Do not remove or modify these signingConfigs. They are necessary for building, installing,
@@ -121,6 +128,8 @@ dependencies {
   // implementation(libs.firebase.appcheck.debug)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
+  implementation(libs.billing.ktx)
+  implementation(libs.play.services.ads)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)

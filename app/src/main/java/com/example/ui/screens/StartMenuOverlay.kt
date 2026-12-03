@@ -29,13 +29,16 @@ import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.AllInclusive
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Diamond
 import androidx.compose.material.icons.filled.EmojiEvents
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Insights
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Repeat
 import androidx.compose.material.icons.filled.Shield
+import androidx.compose.material.icons.filled.ShoppingBag
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.UploadFile
 import androidx.compose.material3.CircularProgressIndicator
@@ -82,6 +85,8 @@ fun StartMenuOverlay(
     onToggleMute: () -> Unit,
     onUploadCustomSongClick: () -> Unit,
     onToggleCustomLoop: (Boolean) -> Unit,
+    onOpenShop: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
     onStartGame: () -> Unit
 ) {
     Box(
@@ -133,26 +138,99 @@ fun StartMenuOverlay(
                         )
                     }
 
-                    IconButton(
-                        onClick = onToggleMute,
-                        modifier = Modifier
-                            .minimumInteractiveComponentSize()
-                            .clip(CircleShape)
-                            .background(Color(0x99120D28))
-                            .border(1.dp, activePalette.primaryNeon.copy(alpha = 0.6f), CircleShape)
-                            .testTag("menu_mute_button")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(
-                            imageVector = if (uiState.isMuted) {
-                                Icons.AutoMirrored.Filled.VolumeOff
-                            } else {
-                                Icons.AutoMirrored.Filled.VolumeUp
-                            },
-                            contentDescription = stringResource(
-                                if (uiState.isMuted) R.string.cd_unmute else R.string.cd_mute
-                            ),
-                            tint = if (uiState.isMuted) Color(0xFFFF5E7E) else activePalette.primaryNeon
-                        )
+                        // VIP Shop Quick Button with Neon Gems count
+                        Row(
+                            modifier = Modifier
+                                .height(46.dp)
+                                .clip(RoundedCornerShape(23.dp))
+                                .background(
+                                    Brush.horizontalGradient(
+                                        colors = listOf(
+                                            NeonGold.copy(alpha = 0.28f),
+                                            NeonMagenta.copy(alpha = 0.26f)
+                                        )
+                                    )
+                                )
+                                .border(1.2.dp, NeonGold.copy(alpha = 0.8f), RoundedCornerShape(23.dp))
+                                .clickable(onClick = onOpenShop)
+                                .padding(horizontal = 12.dp)
+                                .testTag("menu_open_shop_button"),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ShoppingBag,
+                                contentDescription = stringResource(R.string.cd_shop),
+                                tint = NeonGold,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.btn_open_shop),
+                                style = MaterialTheme.typography.labelLarge,
+                                fontSize = 12.sp,
+                                color = Color.White
+                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Diamond,
+                                    contentDescription = null,
+                                    tint = NeonCyan,
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = formatArcadeNumber(uiState.savedStats.neonGems),
+                                    fontFamily = OrbitronFontFamily,
+                                    fontWeight = FontWeight.Bold,
+                                    fontSize = 11.sp,
+                                    color = NeonCyan
+                                )
+                            }
+                        }
+
+                        IconButton(
+                            onClick = onOpenDiagnostics,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(CircleShape)
+                                .background(Color(0x99120D28))
+                                .border(1.dp, NeonCyan.copy(alpha = 0.55f), CircleShape)
+                                .testTag("menu_diagnostics_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Insights,
+                                contentDescription = stringResource(R.string.cd_diagnostics),
+                                tint = NeonCyan
+                            )
+                        }
+
+                        IconButton(
+                            onClick = onToggleMute,
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(CircleShape)
+                                .background(Color(0x99120D28))
+                                .border(1.dp, activePalette.primaryNeon.copy(alpha = 0.6f), CircleShape)
+                                .testTag("menu_mute_button")
+                        ) {
+                            Icon(
+                                imageVector = if (uiState.isMuted) {
+                                    Icons.AutoMirrored.Filled.VolumeOff
+                                } else {
+                                    Icons.AutoMirrored.Filled.VolumeUp
+                                },
+                                contentDescription = stringResource(
+                                    if (uiState.isMuted) R.string.cd_unmute else R.string.cd_mute
+                                ),
+                                tint = if (uiState.isMuted) Color(0xFFFF5E7E) else activePalette.primaryNeon
+                            )
+                        }
                     }
                 }
 

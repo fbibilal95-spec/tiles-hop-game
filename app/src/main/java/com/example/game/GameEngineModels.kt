@@ -37,24 +37,25 @@ class NeonTile(
 )
 
 class TrailPoint(
-    var x: Float,
-    var y: Float,
-    var z: Float,
-    var alpha: Float
+    var x: Float = 0f,
+    var y: Float = 0f,
+    var z: Float = 0f,
+    var alpha: Float = 0f
 )
 
 class Particle3D(
-    var x: Float,
-    var y: Float,
-    var z: Float,
-    var vx: Float,
-    var vy: Float,
-    var vz: Float,
-    var life: Float,
-    var maxLife: Float,
-    var size: Float,
-    var color: Color,
-    var isDiamond: Boolean
+    var active: Boolean = false,
+    var x: Float = 0f,
+    var y: Float = 0f,
+    var z: Float = 0f,
+    var vx: Float = 0f,
+    var vy: Float = 0f,
+    var vz: Float = 0f,
+    var life: Float = 0f,
+    var maxLife: Float = 0.5f,
+    var size: Float = 0.14f,
+    var color: Color = Color.Cyan,
+    var isDiamond: Boolean = false
 )
 
 class FloatingPopup(
@@ -101,5 +102,6 @@ data class GameHudSnapshot(
     val currentThemeName: String = NeonThemePalette.ELECTRIC_BLUE.nameArabic,
     val isNewHighScore: Boolean = false,
     val hasDraggedOnce: Boolean = false,
-    val isDropFlashActive: Boolean = false
+    val isDropFlashActive: Boolean = false,
+    val earnedGemsThisRun: Int = 0
 )

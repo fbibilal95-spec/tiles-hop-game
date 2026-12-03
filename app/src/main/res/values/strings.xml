@@ -40,4 +40,42 @@
     <string name="cd_trophy">أفضل نتيجة</string>
     <string name="cd_bolt">أعلى كومبو</string>
     <string name="cd_retry">إعادة المحاولة</string>
+
+    <!-- VIP Shop, Billing & Rewarded Ads -->
+    <string name="btn_open_shop">متجر VIP</string>
+    <string name="shop_title">متجر النيون VIP</string>
+    <string name="shop_tab_balls">كرات النيون</string>
+    <string name="shop_tab_worlds">الخلفيات VIP</string>
+    <string name="shop_tab_bundle">الباقة الملكية</string>
+    <string name="shop_gems_label">جواهر النيون</string>
+    <string name="shop_watch_ad_gems">شاهد إعلاناً (+150 جوهرة)</string>
+    <string name="shop_ad_loading">جارٍ تجهيز الإعلان...</string>
+    <string name="shop_ad_unavailable">الإعلان غير متاح حالياً، أعد المحاولة</string>
+    <string name="shop_restore_purchases">استعادة المشتريات</string>
+    <string name="shop_equipped">مُجهّز ✓</string>
+    <string name="shop_equip">تجهيز</string>
+    <string name="shop_buy_vip">شراء عبر Google Play</string>
+    <string name="shop_unlock_gems">فتح بالجواهر</string>
+    <string name="shop_vip_badge">VIP</string>
+    <string name="shop_free_badge">مجاني</string>
+    <string name="shop_bundle_title">باقة النيون الملكية الشاملة</string>
+    <string name="shop_bundle_desc">افتح جميع كرات VIP وجميع الخلفيات الفاخرة بشكل دائم + 1000 جوهرة فورية</string>
+    <string name="gameover_watch_ad_revive">إعلان لمضاعفة الجواهر (+100)</string>
+    <string name="billing_connected">متصل بـ Google Play Billing</string>
+    <string name="billing_connecting">جارٍ الاتصال بـ Google Play...</string>
+    <string name="billing_unavailable">متجر Google Play غير متصل على هذا الجهاز</string>
+
+    <!-- Analytics & Diagnostics -->
+    <string name="diagnostics_title">التحليلات وأداء اللعبة</string>
+    <string name="diagnostics_fps">معدل الإطارات</string>
+    <string name="diagnostics_memory">الذاكرة المستخدمة</string>
+    <string name="diagnostics_events">الأحداث المسجلة</string>
+    <string name="diagnostics_errors">الأخطاء والأعطال</string>
+    <string name="diagnostics_recent_events">أحدث أحداث سلوك اللاعبين</string>
+    <string name="diagnostics_recent_errors">سجل الأخطاء والاستثناءات</string>
+    <string name="diagnostics_no_errors">لا توجد أخطاء مسجلة — اللعبة مستقرة تماماً</string>
+    <string name="diagnostics_clear">مسح السجل</string>
+    <string name="cd_shop">متجر VIP</string>
+    <string name="cd_diagnostics">التحليلات والأداء</string>
+    <string name="cd_close">إغلاق</string>
 </resources>

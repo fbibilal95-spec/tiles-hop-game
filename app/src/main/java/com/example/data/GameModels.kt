@@ -213,6 +213,55 @@ data class NeonThemePalette(
             ballGlow = Color(0xFF00FF9D)
         )
 
+        // Exclusive Shop / VIP World Palettes
+        val COSMIC_NEBULA = NeonThemePalette(
+            nameArabic = "مجرة السديم",
+            skyTop = Color(0xFF09031C),
+            skyMid = Color(0xFF230B4E),
+            skyHorizon = Color(0xFF7B2CBF),
+            primaryNeon = Color(0xFFC77DFF),
+            secondaryNeon = Color(0xFF00F5FF),
+            accentGlow = Color(0xFFFF9E00),
+            tileFill = Color(0xAA1B0A3A),
+            palmLeaf = Color(0xFFE0AAFF),
+            palmTrunk = Color(0xFF7B2CBF),
+            mountainLine = Color(0xFFC77DFF),
+            ballCore = Color(0xFFF3E5FF),
+            ballGlow = Color(0xFFC77DFF)
+        )
+
+        val GOLDEN_PHARAOH = NeonThemePalette(
+            nameArabic = "الفرعون الذهبي VIP",
+            skyTop = Color(0xFF140C02),
+            skyMid = Color(0xFF331E05),
+            skyHorizon = Color(0xFFFFB703),
+            primaryNeon = Color(0xFFFFD166),
+            secondaryNeon = Color(0xFF00E5FF),
+            accentGlow = Color(0xFFFF9F1C),
+            tileFill = Color(0xAA2B1B05),
+            palmLeaf = Color(0xFFFFD166),
+            palmTrunk = Color(0xFFE09F3E),
+            mountainLine = Color(0xFFFFD166),
+            ballCore = Color(0xFFFFF8DC),
+            ballGlow = Color(0xFFFFB703)
+        )
+
+        val TOKYO_OVERDRIVE = NeonThemePalette(
+            nameArabic = "طوكيو أوفردرايف VIP",
+            skyTop = Color(0xFF0D0214),
+            skyMid = Color(0xFF28052E),
+            skyHorizon = Color(0xFFFF0054),
+            primaryNeon = Color(0xFFFF0054),
+            secondaryNeon = Color(0xFF00F5FF),
+            accentGlow = Color(0xFFFFBE0B),
+            tileFill = Color(0xAA1F0524),
+            palmLeaf = Color(0xFF00F5FF),
+            palmTrunk = Color(0xFFFF0054),
+            mountainLine = Color(0xFFFF0054),
+            ballCore = Color(0xFFFFE5EC),
+            ballGlow = Color(0xFFFF0054)
+        )
+
         val allThemes: List<NeonThemePalette> = listOf(
             FIERY_SUNSET,
             ELECTRIC_BLUE,
@@ -238,6 +287,176 @@ data class NeonThemePalette(
                 ballGlow = lerp(a.ballGlow, b.ballGlow, f)
             )
         }
+    }
+}
+
+enum class BallVisualEffect {
+    CLASSIC,
+    STARLIGHT_HALO,
+    SOLAR_CORONA,
+    CYBER_PRISM_RINGS,
+    EMERALD_DRAGON_AURA
+}
+
+enum class BallSkin(
+    val id: String,
+    val arabicName: String,
+    val arabicDescription: String,
+    val coreColor: Color?,
+    val glowColor: Color?,
+    val rimColor: Color?,
+    val effect: BallVisualEffect,
+    val isVipBilling: Boolean,
+    val playProductId: String?,
+    val gemCost: Int,
+    val fallbackPriceLabel: String
+) {
+    NEON_CLASSIC(
+        id = "ball_classic",
+        arabicName = "كرة النيون الكلاسيكية",
+        arabicDescription = "تتغير ألوانها ديناميكياً مع كل Beat Drop",
+        coreColor = null,
+        glowColor = null,
+        rimColor = null,
+        effect = BallVisualEffect.CLASSIC,
+        isVipBilling = false,
+        playProductId = null,
+        gemCost = 0,
+        fallbackPriceLabel = "مجاني"
+    ),
+    PLASMA_STARLIGHT(
+        id = "ball_plasma_starlight",
+        arabicName = "نجم البلازما",
+        arabicDescription = "هالة نجمية زرقاء-بنفسجية متوهجة قابلة للفتح بالجواهر",
+        coreColor = Color(0xFFE0FBFF),
+        glowColor = Color(0xFF7B2CBF),
+        rimColor = Color(0xFF00F5FF),
+        effect = BallVisualEffect.STARLIGHT_HALO,
+        isVipBilling = false,
+        playProductId = null,
+        gemCost = 300,
+        fallbackPriceLabel = "300 جوهرة"
+    ),
+    SOLAR_NOVA_VIP(
+        id = "vip_ball_solar_nova",
+        arabicName = "شمس السوبرنوفا VIP",
+        arabicDescription = "كرة لهب ذهبي مع حلقات طاقة شمسية متفجرة وأثر ناري",
+        coreColor = Color(0xFFFFF8D6),
+        glowColor = Color(0xFFFF6B00),
+        rimColor = Color(0xFFFFD166),
+        effect = BallVisualEffect.SOLAR_CORONA,
+        isVipBilling = true,
+        playProductId = "vip_ball_solar_nova",
+        gemCost = 0,
+        fallbackPriceLabel = "$1.99"
+    ),
+    CYBER_PRISM_VIP(
+        id = "vip_ball_cyber_prism",
+        arabicName = "المنشور السيبراني VIP",
+        arabicDescription = "مدارات ليزرية دوارة ثنائية الألوان بتأثير نيون فاخر",
+        coreColor = Color(0xFFFFFFFF),
+        glowColor = Color(0xFFFF1E8E),
+        rimColor = Color(0xFF00F5FF),
+        effect = BallVisualEffect.CYBER_PRISM_RINGS,
+        isVipBilling = true,
+        playProductId = "vip_ball_cyber_prism",
+        gemCost = 0,
+        fallbackPriceLabel = "$2.49"
+    ),
+    EMERALD_DRAGON_VIP(
+        id = "vip_ball_emerald_dragon",
+        arabicName = "تنين الزمرد VIP",
+        arabicDescription = "هالة زمردية مشتعلة مع نبض كريستالي خارق على الإيقاع",
+        coreColor = Color(0xFFE6FFF5),
+        glowColor = Color(0xFF00FF9D),
+        rimColor = Color(0xFF00E5FF),
+        effect = BallVisualEffect.EMERALD_DRAGON_AURA,
+        isVipBilling = true,
+        playProductId = "vip_ball_emerald_dragon",
+        gemCost = 0,
+        fallbackPriceLabel = "$2.99"
+    );
+
+    companion object {
+        fun fromId(id: String?): BallSkin = entries.firstOrNull { it.id == id } ?: NEON_CLASSIC
+    }
+}
+
+enum class WorldSkin(
+    val id: String,
+    val arabicName: String,
+    val arabicDescription: String,
+    val palette: NeonThemePalette?,
+    val isVipBilling: Boolean,
+    val playProductId: String?,
+    val gemCost: Int,
+    val fallbackPriceLabel: String
+) {
+    DYNAMIC_SYNTHWAVE(
+        id = "world_dynamic",
+        arabicName = "عوالم النيون المتغيرة",
+        arabicDescription = "تنقل تلقائي بين 4 ثيمات نيون مع كل Beat Drop",
+        palette = null,
+        isVipBilling = false,
+        playProductId = null,
+        gemCost = 0,
+        fallbackPriceLabel = "مجاني"
+    ),
+    COSMIC_NEBULA(
+        id = "world_cosmic_nebula",
+        arabicName = "مجرة السديم",
+        arabicDescription = "سماء كونية بنفسجية فاخرة مع أفق سماوي متوهج",
+        palette = NeonThemePalette.COSMIC_NEBULA,
+        isVipBilling = false,
+        playProductId = null,
+        gemCost = 450,
+        fallbackPriceLabel = "450 جوهرة"
+    ),
+    GOLDEN_PHARAOH_VIP(
+        id = "vip_world_golden_pharaoh",
+        arabicName = "أهرامات الفرعون الذهبي VIP",
+        arabicDescription = "عالم ذهبي ملكي بأهرامات مضيئة وأشجار نخيل ذهبية",
+        palette = NeonThemePalette.GOLDEN_PHARAOH,
+        isVipBilling = true,
+        playProductId = "vip_world_golden_pharaoh",
+        gemCost = 0,
+        fallbackPriceLabel = "$2.99"
+    ),
+    TOKYO_OVERDRIVE_VIP(
+        id = "vip_world_tokyo_overdrive",
+        arabicName = "طوكيو أوفردرايف VIP",
+        arabicDescription = "أضواء قرمزية وسماوية فائقة التباين مستوحاة من سايبر طوكيو",
+        palette = NeonThemePalette.TOKYO_OVERDRIVE,
+        isVipBilling = true,
+        playProductId = "vip_world_tokyo_overdrive",
+        gemCost = 0,
+        fallbackPriceLabel = "$2.99"
+    );
+
+    companion object {
+        fun fromId(id: String?): WorldSkin = entries.firstOrNull { it.id == id } ?: DYNAMIC_SYNTHWAVE
+    }
+}
+
+object ShopProducts {
+    const val VIP_BUNDLE_ALL_ACCESS = "vip_bundle_all_access"
+    const val VIP_BUNDLE_FALLBACK_PRICE = "$6.99"
+
+    val allPlayBillingProductIds: List<String> = buildList {
+        BallSkin.entries.mapNotNullTo(this) { it.playProductId }
+        WorldSkin.entries.mapNotNullTo(this) { it.playProductId }
+        add(VIP_BUNDLE_ALL_ACCESS)
+    }
+
+    val defaultOwnedIds: Set<String> = setOf(
+        BallSkin.NEON_CLASSIC.id,
+        WorldSkin.DYNAMIC_SYNTHWAVE.id
+    )
+
+    val allVipEntitlementIds: Set<String> = buildSet {
+        BallSkin.entries.filter { it.isVipBilling }.forEach { add(it.id) }
+        WorldSkin.entries.filter { it.isVipBilling }.forEach { add(it.id) }
+        add(VIP_BUNDLE_ALL_ACCESS)
     }
 }
 
@@ -276,5 +495,9 @@ data class SavedPlayerStats(
     val selectedTrackId: String = SongTrack.ENDLESS_MEGA_MIX.id,
     val selectedDifficultyId: String = DifficultyMode.ENDLESS_HEARTS.id,
     val isChillMode: Boolean = false,
-    val isMuted: Boolean = false
+    val isMuted: Boolean = false,
+    val neonGems: Int = 100,
+    val ownedItemIds: Set<String> = ShopProducts.defaultOwnedIds,
+    val equippedBallSkinId: String = BallSkin.NEON_CLASSIC.id,
+    val equippedWorldSkinId: String = WorldSkin.DYNAMIC_SYNTHWAVE.id
 )
