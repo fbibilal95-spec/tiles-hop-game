@@ -16,6 +16,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -42,6 +43,7 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.BallSkin
 import com.example.data.WorldSkin
 import com.example.game.GamePhase
+import com.example.game.RhythmWorldEngine
 import com.example.ui.renderer.Neon3DRenderer
 import com.example.viewmodel.NeonRhythmViewModel
 
@@ -65,7 +67,7 @@ fun NeonRhythmScreen(
     val context = LocalContext.current
     val hostActivity = remember(context) { context.findActivity() }
 
-    var frameTick by remember { mutableLongStateOf(0L) }
+    val frameTickState = remember { mutableLongStateOf(0L) }
     var leftKeyHeld by remember { mutableStateOf(false) }
     var rightKeyHeld by remember { mutableStateOf(false) }
 
@@ -113,10 +115,11 @@ fun NeonRhythmScreen(
         }
     }
 
-    // Smooth 60 FPS VSync Choreographer Frame Loop + periodic 1Hz performance telemetry report
+    // VSync Choreographer loop: passes exact nowNanos for sub-millisecond audio-jump sync
+    // and only triggers Compose HUD state updates when hudVersion changes.
     LaunchedEffect(Unit) {
         var lastFrameNanos = 0L
-        var hudSyncCounter = 0
+        var lastSyncedHudVersion = -1
         var telemetrySyncCounter = 0
         while (true) {
             withFrameNanos { nowNanos ->
@@ -129,12 +132,12 @@ fun NeonRhythmScreen(
                     engine.onKeyboardSteer(keyDir, dt.coerceAtMost(0.05f))
                 }
 
-                engine.stepFrame(dt)
-                frameTick = nowNanos
+                engine.stepFrame(dt, nowNanos)
+                frameTickState.longValue = nowNanos
 
-                hudSyncCounter++
-                if (hudSyncCounter >= 3) {
-                    hudSyncCounter = 0
+                val currentHudVersion = engine.hudVersion
+                if (currentHudVersion != lastSyncedHudVersion) {
+                    lastSyncedHudVersion = currentHudVersion
                     viewModel.syncHudFromEngine()
                 }
 
@@ -182,38 +185,12 @@ fun NeonRhythmScreen(
                     }
                 }
         ) {
-            // Live 60 FPS Memory-Optimized 3D Neon World Canvas
-            Canvas(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .testTag("neon_3d_canvas")
-                    .pointerInput(Unit) {
-                        awaitEachGesture {
-                            val down = awaitFirstDown(requireUnconsumed = false)
-                            var prevX = down.position.x
-                            val widthF = size.width.toFloat().coerceAtLeast(1f)
-                            while (true) {
-                                val event = awaitPointerEvent()
-                                val change = event.changes.firstOrNull { it.id == down.id }
-                                    ?: event.changes.firstOrNull()
-                                    ?: break
-                                if (!change.pressed) break
-                                val dx = change.position.x - prevX
-                                prevX = change.position.x
-                                if (dx != 0f) {
-                                    engine.onHorizontalDrag(dx / widthF)
-                                }
-                            }
-                        }
-                    }
-            ) {
-                val unusedTick = frameTick
-                if (unusedTick >= 0L) {
-                    with(renderer) {
-                        renderWorld(engine)
-                    }
-                }
-            }
+            // Isolated 60/120 FPS 3D Canvas — never recomposes on HUD score/combo changes
+            NeonWorldCanvas(
+                engine = engine,
+                renderer = renderer,
+                frameTickState = frameTickState
+            )
 
             // Glassmorphic Arabic UI Overlays matching active GamePhase
             when (uiState.hud.phase) {
@@ -328,6 +305,46 @@ fun NeonRhythmScreen(
                     onClearLogs = viewModel::clearDiagnosticsLogs,
                     onClose = viewModel::closeDiagnostics
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun NeonWorldCanvas(
+    engine: RhythmWorldEngine,
+    renderer: Neon3DRenderer,
+    frameTickState: State<Long>
+) {
+    Canvas(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("neon_3d_canvas")
+            .pointerInput(engine) {
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    var prevX = down.position.x
+                    val widthF = size.width.toFloat().coerceAtLeast(1f)
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val change = event.changes.firstOrNull { it.id == down.id }
+                            ?: event.changes.firstOrNull()
+                            ?: break
+                        if (!change.pressed) break
+                        val dx = change.position.x - prevX
+                        prevX = change.position.x
+                        if (dx != 0f) {
+                            engine.onHorizontalDrag(dx / widthF)
+                        }
+                    }
+                }
+            }
+    ) {
+        // Read inside DrawScope only -> skips Compose composition & triggers Draw phase directly
+        val unusedTick = frameTickState.value
+        if (unusedTick >= 0L) {
+            with(renderer) {
+                renderWorld(engine)
             }
         }
     }

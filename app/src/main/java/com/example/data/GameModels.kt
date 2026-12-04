@@ -466,7 +466,8 @@ data class CustomSongMetadata(
     val detectedBpm: Int,
     val energyProfile: FloatArray,
     val durationMs: Long,
-    val loopEnabled: Boolean = true
+    val loopEnabled: Boolean = true,
+    val beatPhaseOffsetMs: Long = 0L
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -475,7 +476,8 @@ data class CustomSongMetadata(
             displayName == other.displayName &&
             detectedBpm == other.detectedBpm &&
             durationMs == other.durationMs &&
-            loopEnabled == other.loopEnabled
+            loopEnabled == other.loopEnabled &&
+            beatPhaseOffsetMs == other.beatPhaseOffsetMs
     }
 
     override fun hashCode(): Int {
@@ -484,6 +486,7 @@ data class CustomSongMetadata(
         result = 31 * result + detectedBpm
         result = 31 * result + durationMs.hashCode()
         result = 31 * result + loopEnabled.hashCode()
+        result = 31 * result + beatPhaseOffsetMs.hashCode()
         return result
     }
 }

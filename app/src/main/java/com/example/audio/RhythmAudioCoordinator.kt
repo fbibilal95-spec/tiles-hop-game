@@ -4,10 +4,12 @@ import android.content.Context
 import android.net.Uri
 import com.example.data.CustomSongMetadata
 import com.example.data.SongTrack
+import kotlin.math.abs
 
 /**
  * Coordinates audio playback seamlessly across the built-in procedural EDM synthesizer
- * and user-uploaded custom audio tracks (MP3/WAV).
+ * and user-uploaded custom audio tracks (MP3/WAV), providing a monotonic phase-locked
+ * beat clock so ball jumps remain silky-smooth and locked to the audible melody.
  */
 class RhythmAudioCoordinator(context: Context) {
 
@@ -15,9 +17,14 @@ class RhythmAudioCoordinator(context: Context) {
     private val customPlayer = CustomAudioPlayer(context)
 
     private var usingCustom = false
+    private var activeTrackSelection: SongTrack = SongTrack.ENDLESS_MEGA_MIX
+
+    // Monotonic PLL filter preventing micro-jitter or backward snaps on VSync
+    private var smoothedBeatPosition: Double = 0.0
+    private var hasInitializedClock: Boolean = false
 
     val currentBeatPosition: Double
-        get() = if (usingCustom) customPlayer.currentBeatPosition else proceduralEngine.currentBeatPosition
+        get() = smoothedBeatPosition
 
     val bassEnergy: Float
         get() = if (usingCustom) customPlayer.bassEnergy else proceduralEngine.bassEnergy
@@ -39,7 +46,7 @@ class RhythmAudioCoordinator(context: Context) {
 
     val currentEffectiveBpm: Int
         get() = if (usingCustom) {
-            124
+            customPlayer.detectedBpm
         } else {
             proceduralEngine.effectiveBpm.toInt()
         }
@@ -55,6 +62,9 @@ class RhythmAudioCoordinator(context: Context) {
         muted: Boolean
     ) {
         stop()
+        activeTrackSelection = track
+        smoothedBeatPosition = 0.0
+        hasInitializedClock = false
         if (track.isCustom && customSong != null) {
             usingCustom = true
             customPlayer.start(customSong, speedMultiplier, muted)
@@ -65,15 +75,53 @@ class RhythmAudioCoordinator(context: Context) {
         }
     }
 
-    fun pollFrame(deltaSec: Float) {
+    /**
+     * Advances and returns the ultra-smooth, strictly monotonic audio-locked beat position
+     * for the exact display VSync timestamp [nowNanos].
+     */
+    fun pollFrameAndGetBeat(deltaSec: Float, nowNanos: Long): Double {
         if (usingCustom) {
-            customPlayer.pollFrame(deltaSec)
+            customPlayer.pollFrame(deltaSec, nowNanos)
+            val target = customPlayer.currentBeatPosition
+            smoothedBeatPosition = if (!hasInitializedClock) {
+                hasInitializedClock = true
+                target
+            } else {
+                maxOf(smoothedBeatPosition, target)
+            }
+            return smoothedBeatPosition
+        }
+
+        val target = proceduralEngine.getBeatAtNanos(nowNanos)
+        if (!hasInitializedClock) {
+            hasInitializedClock = true
+            smoothedBeatPosition = target
+            return target
+        }
+
+        val beatsPerSec = proceduralEngine.effectiveBpm / 60.0
+        val predicted = smoothedBeatPosition + beatsPerSec * deltaSec.toDouble().coerceIn(0.0, 0.05)
+        val drift = target - predicted
+
+        val next = when {
+            abs(drift) > 0.35 -> target
+            else -> predicted + drift * 0.22
+        }
+        smoothedBeatPosition = maxOf(smoothedBeatPosition, next)
+        return smoothedBeatPosition
+    }
+
+    fun getMelodyJumpHint(beatPos: Double): MelodyJumpHint {
+        return if (usingCustom) {
+            customPlayer.getMelodyJumpHint(beatPos)
+        } else {
+            proceduralEngine.getMelodyJumpHint(beatPos, activeTrackSelection)
         }
     }
 
-    fun triggerPerfectChime(combo: Int) {
+    fun triggerLandingAccent(isPerfect: Boolean, combo: Int) {
         if (!usingCustom) {
-            proceduralEngine.triggerPerfectChime(combo)
+            proceduralEngine.triggerLandingAccent(isPerfect, combo)
         }
     }
 
@@ -91,5 +139,7 @@ class RhythmAudioCoordinator(context: Context) {
         proceduralEngine.stop()
         customPlayer.stop()
         usingCustom = false
+        smoothedBeatPosition = 0.0
+        hasInitializedClock = false
     }
 }

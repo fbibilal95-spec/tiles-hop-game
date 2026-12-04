@@ -12,11 +12,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.nio.ByteOrder
 import kotlin.math.abs
+import kotlin.math.floor
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
- * Analyzes user-uploaded MP3/WAV audio files (BPM & beat energy envelope via MediaExtractor + MediaCodec)
- * and plays them via MediaPlayer with optional Endless Looping & real-time beat-sync telemetry.
+ * Analyzes user-uploaded MP3/WAV audio files (BPM, beat-phase onset offset & energy envelope
+ * via MediaExtractor + MediaCodec) and plays them via MediaPlayer with a smooth phase-locked
+ * beat clock to prevent MediaPlayer.currentPosition stair-stepping jitter.
  */
 class CustomAudioPlayer(private val context: Context) {
 
@@ -29,6 +32,9 @@ class CustomAudioPlayer(private val context: Context) {
     private var lastPositionMs: Int = 0
     private var lastDropIndex: Int = -1
 
+    private var pllBeatPosition: Double = 0.0
+    private var lastPllNanos: Long = 0L
+
     @Volatile var currentBeatPosition: Double = 0.0
         private set
     @Volatile var bassEnergy: Float = 0f
@@ -37,6 +43,9 @@ class CustomAudioPlayer(private val context: Context) {
         private set
     @Volatile var beatDropCounter: Int = 0
         private set
+
+    val detectedBpm: Int
+        get() = ((currentMeta?.detectedBpm ?: 124) * speedMult).toInt().coerceAtLeast(60)
 
     suspend fun analyzeAudioUri(uri: Uri, loopEnabled: Boolean = true): CustomSongMetadata =
         withContext(Dispatchers.IO) {
@@ -48,7 +57,8 @@ class CustomAudioPlayer(private val context: Context) {
                 detectedBpm = analysis.bpm,
                 energyProfile = analysis.energyProfile,
                 durationMs = analysis.durationMs,
-                loopEnabled = loopEnabled
+                loopEnabled = loopEnabled,
+                beatPhaseOffsetMs = analysis.phaseOffsetMs
             )
         }
 
@@ -61,7 +71,9 @@ class CustomAudioPlayer(private val context: Context) {
         loopCount = 0
         lastPositionMs = 0
         lastDropIndex = -1
+        pllBeatPosition = 0.0
         currentBeatPosition = 0.0
+        lastPllNanos = System.nanoTime()
         beatDropCounter = 0
 
         try {
@@ -80,29 +92,51 @@ class CustomAudioPlayer(private val context: Context) {
     }
 
     /**
-     * Called once per frame from the 60 FPS game loop to update beat position and real-time audio energy.
+     * Smoothly advances the beat clock at VSync cadence and phase-locks gently to MediaPlayer
+     * timestamps so jumps remain strictly continuous and aligned with audio beats.
      */
-    fun pollFrame(deltaSec: Float) {
+    fun pollFrame(deltaSec: Float, nowNanos: Long = System.nanoTime()) {
         val meta = currentMeta ?: return
         if (isPaused) {
             bassEnergy *= 0.88f
             midEnergy *= 0.88f
+            lastPllNanos = nowNanos
             return
         }
+
+        val frameDt = if (lastPllNanos == 0L) {
+            deltaSec.toDouble().coerceIn(0.001, 0.05)
+        } else {
+            ((nowNanos - lastPllNanos) / 1_000_000_000.0).coerceIn(0.0005, 0.06)
+        }
+        lastPllNanos = nowNanos
+
+        val effectiveBpm = meta.detectedBpm * speedMult.toDouble()
+        val beatsPerSec = effectiveBpm / 60.0
+        pllBeatPosition += frameDt * beatsPerSec
 
         val player = mediaPlayer
         if (player != null) {
             try {
                 val posMs = player.currentPosition.coerceAtLeast(0)
-                // Detect loop wrap-around for endless continuous beat counter
                 if (posMs + 800 < lastPositionMs) {
                     loopCount++
                 }
+                val posChanged = posMs != lastPositionMs
                 lastPositionMs = posMs
 
-                val totalMs = loopCount * meta.durationMs.coerceAtLeast(1000L) + posMs
-                val effectiveBpm = meta.detectedBpm * speedMult.toDouble()
-                currentBeatPosition = (totalMs / 60000.0) * effectiveBpm
+                val totalMs = (loopCount * meta.durationMs.coerceAtLeast(1000L) + posMs - meta.beatPhaseOffsetMs).coerceAtLeast(0L)
+                val hardwareBeat = (totalMs / 60000.0) * effectiveBpm
+
+                if (posChanged) {
+                    val drift = hardwareBeat - pllBeatPosition
+                    when {
+                        abs(drift) > 0.35 -> pllBeatPosition = hardwareBeat
+                        drift > 0.0 -> pllBeatPosition += drift * 0.28
+                        else -> pllBeatPosition += drift * 0.12
+                    }
+                }
+                currentBeatPosition = pllBeatPosition
 
                 // Sample pre-analyzed energy profile at current playback timestamp
                 val profile = meta.energyProfile
@@ -114,7 +148,6 @@ class CustomAudioPlayer(private val context: Context) {
                     bassEnergy = (rawEnergy * 0.7f + beatPulse * beatPulse * 0.35f).coerceIn(0f, 1f)
                     midEnergy = (rawEnergy * 0.85f + 0.15f).coerceIn(0f, 1f)
 
-                    // Trigger dynamic theme drop every 32 beats on high-energy peaks
                     val dropBucket = (currentBeatPosition / 32.0).toInt()
                     if (dropBucket > lastDropIndex && dropBucket > 0) {
                         lastDropIndex = dropBucket
@@ -122,16 +155,43 @@ class CustomAudioPlayer(private val context: Context) {
                     }
                 }
             } catch (_: Exception) {
-                advanceFallback(meta, deltaSec)
+                advanceFallback(meta, frameDt)
             }
         } else {
-            advanceFallback(meta, deltaSec)
+            advanceFallback(meta, frameDt)
         }
     }
 
-    private fun advanceFallback(meta: CustomSongMetadata, deltaSec: Float) {
+    fun getMelodyJumpHint(beatPos: Double): MelodyJumpHint {
+        val meta = currentMeta ?: return MelodyJumpHint(1.0, 0f, false)
+        val profile = meta.energyProfile
+        if (profile.isEmpty() || meta.durationMs <= 0L) {
+            return MelodyJumpHint(1.0, 0f, false)
+        }
+        val effectiveBpm = (meta.detectedBpm * speedMult.toDouble()).coerceAtLeast(60.0)
+        val frac = (beatPos - floor(beatPos)).toFloat()
+        if (abs(frac - 0.5f) < 0.12f) {
+            return MelodyJumpHint(0.5, 0f, true)
+        }
+        val msAtBeat = ((beatPos / effectiveBpm) * 60000.0).toLong() + meta.beatPhaseOffsetMs
+        val msNextBeat = (((beatPos + 1.0) / effectiveBpm) * 60000.0).toLong() + meta.beatPhaseOffsetMs
+        val idxNow = ((msAtBeat % meta.durationMs).toFloat() / meta.durationMs * (profile.size - 1)).toInt().coerceIn(0, profile.lastIndex)
+        val idxNext = ((msNextBeat % meta.durationMs).toFloat() / meta.durationMs * (profile.size - 1)).toInt().coerceIn(0, profile.lastIndex)
+        val eNow = profile[idxNow]
+        val eNext = profile[idxNext]
+        val contour = ((eNext - eNow) * 2.2f).coerceIn(-1f, 1f)
+        val isBurst = beatPos >= 4.0 && eNow > 0.78f && eNext > 0.72f && floor(beatPos).toInt() % 4 == 0
+        return MelodyJumpHint(
+            beatStep = if (isBurst) 0.5 else 1.0,
+            pitchContour = contour,
+            isMelodyBurst = isBurst
+        )
+    }
+
+    private fun advanceFallback(meta: CustomSongMetadata, frameDt: Double) {
         val effectiveBpm = meta.detectedBpm * speedMult.toDouble()
-        currentBeatPosition += (effectiveBpm / 60.0) * deltaSec
+        pllBeatPosition += (effectiveBpm / 60.0) * frameDt
+        currentBeatPosition = pllBeatPosition
         val frac = (currentBeatPosition % 1.0).toFloat()
         bassEnergy = ((1f - frac) * (1f - frac)).coerceIn(0f, 1f)
         midEnergy = (0.4f + 0.4f * bassEnergy).coerceIn(0f, 1f)
@@ -139,6 +199,7 @@ class CustomAudioPlayer(private val context: Context) {
 
     fun setPaused(paused: Boolean) {
         isPaused = paused
+        lastPllNanos = System.nanoTime()
         try {
             mediaPlayer?.let { mp ->
                 if (paused && mp.isPlaying) mp.pause()
@@ -195,7 +256,8 @@ class CustomAudioPlayer(private val context: Context) {
     private data class AudioAnalysisResult(
         val bpm: Int,
         val energyProfile: FloatArray,
-        val durationMs: Long
+        val durationMs: Long,
+        val phaseOffsetMs: Long
     )
 
     private fun extractEnergyAndBpm(uri: Uri): AudioAnalysisResult {
@@ -237,7 +299,7 @@ class CustomAudioPlayer(private val context: Context) {
                 start()
             }
 
-            // Decode up to 22 seconds of PCM to compute energy windows (every ~50ms) and estimate BPM
+            // Decode up to 22 seconds of PCM to compute 50ms energy windows, BPM, and downbeat phase
             val maxAnalyzeUs = 22_000_000L
             val windowEnergies = ArrayList<Float>(450)
             val bufferInfo = MediaCodec.BufferInfo()
@@ -298,20 +360,18 @@ class CustomAudioPlayer(private val context: Context) {
                 return fallbackAnalysis(durationMs)
             }
 
-            // Normalize energy envelope to 0..1
             val maxE = windowEnergies.maxOrNull()?.coerceAtLeast(0.01f) ?: 1f
             val normalized = FloatArray(windowEnergies.size) { idx ->
                 (windowEnergies[idx] / maxE).coerceIn(0f, 1f)
             }
 
-            // Autocorrelate onset flux to estimate BPM between 96 and 156 BPM (20Hz window rate)
             val flux = FloatArray(normalized.size) { i ->
                 if (i == 0) 0f else (normalized[i] - normalized[i - 1]).coerceAtLeast(0f)
             }
             var bestBpm = 124
             var bestScore = -1f
             for (bpm in 96..156 step 2) {
-                val lagFloat = (60f / bpm) * 20f // windows per beat
+                val lagFloat = (60f / bpm) * 20f
                 val lag1 = lagFloat.toInt().coerceAtLeast(4)
                 val lag2 = (lagFloat * 2f).toInt().coerceAtLeast(8)
                 var score = 0f
@@ -324,7 +384,27 @@ class CustomAudioPlayer(private val context: Context) {
                 }
             }
 
-            // Tile the analyzed energy envelope smoothly across full track length if track > 22s
+            // Find exact first-beat phase offset (0 .. beatPeriod) aligning with strongest onset grid
+            val beatWindows = (60f / bestBpm) * 20f
+            val phaseSteps = beatWindows.toInt().coerceIn(4, 24)
+            var bestPhaseWin = 0
+            var bestPhaseScore = -1f
+            for (phase in 0 until phaseSteps) {
+                var pScore = 0f
+                var beatIdx = 0
+                while (true) {
+                    val wIdx = (phase + beatIdx * beatWindows).toInt()
+                    if (wIdx >= flux.size) break
+                    pScore += flux[wIdx] + normalized[wIdx] * 0.35f
+                    beatIdx++
+                }
+                if (pScore > bestPhaseScore) {
+                    bestPhaseScore = pScore
+                    bestPhaseWin = phase
+                }
+            }
+            val phaseOffsetMs = (bestPhaseWin * 50L).coerceIn(0L, 650L)
+
             val totalBuckets = (durationMs / 100L).toInt().coerceIn(100, 1200)
             val fullProfile = FloatArray(totalBuckets) { idx ->
                 normalized[idx % normalized.size]
@@ -333,7 +413,8 @@ class CustomAudioPlayer(private val context: Context) {
             return AudioAnalysisResult(
                 bpm = bestBpm,
                 energyProfile = fullProfile,
-                durationMs = durationMs
+                durationMs = durationMs,
+                phaseOffsetMs = phaseOffsetMs
             )
         } catch (_: Exception) {
             return fallbackAnalysis()
@@ -354,9 +435,14 @@ class CustomAudioPlayer(private val context: Context) {
 
     private fun fallbackAnalysis(durationMs: Long = 180_000L): AudioAnalysisResult {
         val profile = FloatArray(240) { i ->
-            val beatWave = abs(kotlin.math.sin(i * 0.65)).toFloat()
+            val beatWave = abs(sin(i * 0.65)).toFloat()
             (0.35f + 0.65f * beatWave).coerceIn(0f, 1f)
         }
-        return AudioAnalysisResult(bpm = 124, energyProfile = profile, durationMs = durationMs)
+        return AudioAnalysisResult(
+            bpm = 124,
+            energyProfile = profile,
+            durationMs = durationMs,
+            phaseOffsetMs = 0L
+        )
     }
 }

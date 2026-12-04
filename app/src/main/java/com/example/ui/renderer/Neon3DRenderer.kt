@@ -28,9 +28,10 @@ import kotlin.math.floor
 import kotlin.math.sin
 
 /**
- * Memory-optimized 60 FPS 3D Perspective Neon Canvas Renderer.
- * Uses pre-allocated scratch projection structs, in-place palm sorting, cached sky brushes,
- * hoisted constant geometry arrays, and renders custom VIP Ball Skins & VIP Worlds.
+ * Memory-optimized 60/120 FPS 3D Perspective Neon Canvas Renderer.
+ * Uses pre-allocated scratch projection structs, quantized Stroke LUTs, cached radial/linear
+ * Brush instances, in-place palm sorting, and ball squash/stretch + banking VFX to achieve
+ * zero per-frame heap allocations inside draw loops.
  */
 class Neon3DRenderer {
 
@@ -77,7 +78,7 @@ class Neon3DRenderer {
     private val hexPath = Path()
     private val palmPath = Path()
 
-    // Reusable palm sorting buffer & static comparator (zero list allocations per frame)
+    // Reusable palm sorting buffer & static comparator
     private val palmsSortBuffer = ArrayList<NeonPalmTree>(32)
     private val palmDepthComparator = Comparator<NeonPalmTree> { a, b -> b.z.compareTo(a.z) }
 
@@ -99,7 +100,32 @@ class Neon3DRenderer {
     private val railXs = floatArrayOf(-4.2f, -3.1f, 3.1f, 4.2f)
     private val frondAngles = floatArrayOf(-2.45f, -1.75f, -0.75f, 0.18f, 0.95f)
 
-    // Reusable static strokes
+    // Pre-allocated Stroke lookup tables (eliminates ~220 Stroke allocations/frame)
+    private val roundJoinStrokes = Array(48) { idx ->
+        Stroke(width = 1f + idx * 0.6f, join = StrokeJoin.Round)
+    }
+    private val roundCapStrokes = Array(48) { idx ->
+        Stroke(width = 1f + idx * 0.6f, cap = StrokeCap.Round)
+    }
+    private val plainStrokes = Array(32) { idx ->
+        Stroke(width = 1f + idx * 0.5f)
+    }
+
+    private fun getRoundJoinStroke(width: Float): Stroke {
+        val idx = ((width - 1f) / 0.6f).toInt().coerceIn(0, roundJoinStrokes.lastIndex)
+        return roundJoinStrokes[idx]
+    }
+
+    private fun getRoundCapStroke(width: Float): Stroke {
+        val idx = ((width - 1f) / 0.6f).toInt().coerceIn(0, roundCapStrokes.lastIndex)
+        return roundCapStrokes[idx]
+    }
+
+    private fun getPlainStroke(width: Float): Stroke {
+        val idx = ((width - 1f) * 2f).toInt().coerceIn(0, plainStrokes.lastIndex)
+        return plainStrokes[idx]
+    }
+
     private val strokeHexCore = Stroke(width = 4.2f, join = StrokeJoin.Round)
     private val strokeHexWhite = Stroke(width = 1.6f, join = StrokeJoin.Round)
     private val strokeHexInnerGlow = Stroke(width = 9f, join = StrokeJoin.Round)
@@ -107,7 +133,7 @@ class Neon3DRenderer {
     private val strokeMountainGlow = Stroke(width = 7f, join = StrokeJoin.Round)
     private val strokeMountainCore = Stroke(width = 2.2f, join = StrokeJoin.Round)
 
-    // Cached sky gradient brush (rebuilt only on color/bass bucket or canvas resize)
+    // Cached sky gradient brush
     private var cachedSkyBrush: Brush? = null
     private var cachedSkyTopArgb: Int = 0
     private var cachedSkyMidArgb: Int = 0
@@ -115,7 +141,35 @@ class Neon3DRenderer {
     private var cachedBassBucket: Int = -1
     private var cachedCanvasHeight: Float = -1f
 
-    // Frame projection parameters updated once per frame
+    // Cached horizon bloom brush (drawn centered at Offset.Zero inside translate transform)
+    private var cachedBloomBrush: Brush? = null
+    private var cachedBloomPrimArgb: Int = 0
+    private var cachedBloomAccArgb: Int = 0
+    private var cachedBloomBassBucket: Int = -1
+    private var cachedBloomMidBucket: Int = -1
+    private var cachedBloomRadBucket: Int = -1
+
+    // Cached ball radial brushes (drawn centered at Offset.Zero inside translate transform)
+    private var cachedBallBloomBrush: Brush? = null
+    private var cachedBallGlowArgb: Int = 0
+    private var cachedBallRimArgb: Int = 0
+    private var cachedBallBassBucket: Int = -1
+    private var cachedBallRadBucket: Int = -1
+
+    private var cachedBallBodyBrush: Brush? = null
+    private var cachedBodyCoreArgb: Int = 0
+    private var cachedBodyGlowArgb: Int = 0
+    private var cachedBodyRimArgb: Int = 0
+    private var cachedBodyRadBucket: Int = -1
+
+    // Cached screen flash brush
+    private var cachedFlashBrush: Brush? = null
+    private var cachedFlashArgb: Int = 0
+    private var cachedFlashAlphaBucket: Int = -1
+    private var cachedFlashW: Float = -1f
+    private var cachedFlashH: Float = -1f
+
+    // Frame projection parameters
     private var frameW = 0f
     private var frameHorizonY = 0f
     private var frameFov = 0f
@@ -125,6 +179,13 @@ class Neon3DRenderer {
     private var frameShakeX = 0f
     private var frameShakeY = 0f
 
+    // Dual-pass crisp glow text paints (no GPU blur mask allocations)
+    private val popupGlowPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        textAlign = Paint.Align.CENTER
+        typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+        style = Paint.Style.STROKE
+        strokeJoin = Paint.Join.ROUND
+    }
     private val popupMainPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         textAlign = Paint.Align.CENTER
         typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
@@ -180,6 +241,143 @@ class Neon3DRenderer {
         return built
     }
 
+    private fun getOrBuildHorizonBloomBrush(
+        palette: NeonThemePalette,
+        bass: Float,
+        mid: Float,
+        radius: Float
+    ): Brush {
+        val pArgb = palette.primaryNeon.toArgb()
+        val aArgb = palette.accentGlow.toArgb()
+        val bBucket = (bass * 12f).toInt()
+        val mBucket = (mid * 10f).toInt()
+        val rBucket = (radius / 8f).toInt().coerceAtLeast(1)
+        val existing = cachedBloomBrush
+        if (existing != null &&
+            pArgb == cachedBloomPrimArgb &&
+            aArgb == cachedBloomAccArgb &&
+            bBucket == cachedBloomBassBucket &&
+            mBucket == cachedBloomMidBucket &&
+            rBucket == cachedBloomRadBucket
+        ) {
+            return existing
+        }
+        val built = Brush.radialGradient(
+            colors = listOf(
+                palette.primaryNeon.copy(alpha = 0.34f + (bBucket / 12f) * 0.28f),
+                palette.accentGlow.copy(alpha = 0.14f + (mBucket / 10f) * 0.12f),
+                Color.Transparent
+            ),
+            center = Offset.Zero,
+            radius = rBucket * 8f
+        )
+        cachedBloomBrush = built
+        cachedBloomPrimArgb = pArgb
+        cachedBloomAccArgb = aArgb
+        cachedBloomBassBucket = bBucket
+        cachedBloomMidBucket = mBucket
+        cachedBloomRadBucket = rBucket
+        return built
+    }
+
+    private fun getOrBuildBallBloomBrush(
+        ballGlow: Color,
+        ballRim: Color,
+        bass: Float,
+        radius: Float
+    ): Brush {
+        val gArgb = ballGlow.toArgb()
+        val rArgb = ballRim.toArgb()
+        val bBucket = (bass * 12f).toInt()
+        val rBucket = (radius / 2f).toInt().coerceAtLeast(2)
+        val existing = cachedBallBloomBrush
+        if (existing != null &&
+            gArgb == cachedBallGlowArgb &&
+            rArgb == cachedBallRimArgb &&
+            bBucket == cachedBallBassBucket &&
+            rBucket == cachedBallRadBucket
+        ) {
+            return existing
+        }
+        val rad = rBucket * 2f * 2.55f
+        val built = Brush.radialGradient(
+            colors = listOf(
+                ballGlow.copy(alpha = 0.68f + (bBucket / 12f) * 0.25f),
+                ballRim.copy(alpha = 0.28f),
+                Color.Transparent
+            ),
+            center = Offset.Zero,
+            radius = rad
+        )
+        cachedBallBloomBrush = built
+        cachedBallGlowArgb = gArgb
+        cachedBallRimArgb = rArgb
+        cachedBallBassBucket = bBucket
+        cachedBallRadBucket = rBucket
+        return built
+    }
+
+    private fun getOrBuildBallBodyBrush(
+        ballCore: Color,
+        ballGlow: Color,
+        ballRim: Color,
+        radius: Float
+    ): Brush {
+        val cArgb = ballCore.toArgb()
+        val gArgb = ballGlow.toArgb()
+        val rArgb = ballRim.toArgb()
+        val rBucket = (radius / 2f).toInt().coerceAtLeast(2)
+        val existing = cachedBallBodyBrush
+        if (existing != null &&
+            cArgb == cachedBodyCoreArgb &&
+            gArgb == cachedBodyGlowArgb &&
+            rArgb == cachedBodyRimArgb &&
+            rBucket == cachedBodyRadBucket
+        ) {
+            return existing
+        }
+        val r = rBucket * 2f
+        val built = Brush.radialGradient(
+            colors = listOf(Color.White, ballCore, ballGlow, ballRim),
+            center = Offset(-r * 0.28f, -r * 0.30f),
+            radius = r * 1.35f
+        )
+        cachedBallBodyBrush = built
+        cachedBodyCoreArgb = cArgb
+        cachedBodyGlowArgb = gArgb
+        cachedBodyRimArgb = rArgb
+        cachedBodyRadBucket = rBucket
+        return built
+    }
+
+    private fun getOrBuildFlashBrush(flashColor: Color, alpha: Float, w: Float, h: Float): Brush {
+        val cArgb = flashColor.toArgb()
+        val aBucket = (alpha * 24f).toInt()
+        val existing = cachedFlashBrush
+        if (existing != null &&
+            cArgb == cachedFlashArgb &&
+            aBucket == cachedFlashAlphaBucket &&
+            w == cachedFlashW &&
+            h == cachedFlashH
+        ) {
+            return existing
+        }
+        val built = Brush.radialGradient(
+            colors = listOf(
+                Color.Transparent,
+                flashColor.copy(alpha = (aBucket / 24f) * 0.75f)
+            ),
+            center = Offset(w * 0.5f, h * 0.5f),
+            radius = maxOf(w, h) * 0.72f
+        )
+        cachedFlashBrush = built
+        cachedFlashArgb = cArgb
+        cachedFlashAlphaBucket = aBucket
+        cachedFlashW = w
+        cachedFlashH = h
+        return built
+    }
+
     fun DrawScope.renderWorld(engine: RhythmWorldEngine) {
         val w = size.width
         val h = size.height
@@ -200,12 +398,12 @@ class Neon3DRenderer {
         frameHorizonY = horizonY
         frameFov = fov
         frameCamX = engine.cameraX
-        frameCamY = 3.9f + bass * 0.12f
+        frameCamY = 3.9f + engine.cameraYOffset + bass * 0.12f
         frameCamZ = engine.cameraZ
         frameShakeX = shakeX
         frameShakeY = shakeY
 
-        // 1. Cached Sky Fill (zero per-frame gradient allocations when steady)
+        // 1. Cached Sky Fill
         drawRect(brush = getOrBuildSkyBrush(palette, bass, h))
 
         // Multi-axis Camera Shake roll & FOV punch around screen center
@@ -217,21 +415,16 @@ class Neon3DRenderer {
                 scale(scaleX = shakeZoom, scaleY = shakeZoom, pivot = Offset(w * 0.5f, h * 0.5f))
             }
         }) {
-            val bloomCenter = Offset(w * 0.5f + shakeX * 0.5f, horizonY + shakeY * 0.5f)
+            val bloomX = w * 0.5f + shakeX * 0.5f
+            val bloomY = horizonY + shakeY * 0.5f
             val bloomRadius = w * (0.58f + bass * 0.14f)
-            drawCircle(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        palette.primaryNeon.copy(alpha = 0.34f + bass * 0.28f),
-                        palette.accentGlow.copy(alpha = 0.14f + mid * 0.12f),
-                        Color.Transparent
-                    ),
-                    center = bloomCenter,
-                    radius = bloomRadius
-                ),
-                radius = bloomRadius,
-                center = bloomCenter
-            )
+            withTransform({ translate(bloomX, bloomY) }) {
+                drawCircle(
+                    brush = getOrBuildHorizonBloomBrush(palette, bass, mid, bloomRadius),
+                    radius = bloomRadius,
+                    center = Offset.Zero
+                )
+            }
 
             // 2. Twinkling Starfield
             val stars = engine.stars
@@ -264,7 +457,7 @@ class Neon3DRenderer {
             // 5. Perspective Horizon Grid & Track Light Rails
             drawHorizonGrid(h, horizonY, bass, palette)
 
-            // 6. Symmetrical Neon Palm Trees (In-place sorted far -> near, zero list allocation)
+            // 6. Symmetrical Neon Palm Trees (in-place sorted far -> near)
             palmsSortBuffer.clear()
             palmsSortBuffer.addAll(engine.palmTrees)
             palmsSortBuffer.sortWith(palmDepthComparator)
@@ -283,13 +476,13 @@ class Neon3DRenderer {
                 drawGlassNeonTile(tile, engine.worldTime, bass, palette)
             }
 
-            // 8. Glowing Curved Comet Trail (Zero-allocation ring buffer read)
+            // 8. Glowing Curved Comet Trail
             drawCometTrail(engine, palette)
 
-            // 9. 3D Neon Energy Ball (with VIP Skin VFX!)
+            // 9. 3D Neon Energy Ball (with squash/stretch, lateral banking & VIP Skin VFX)
             drawNeonBall(engine, palette)
 
-            // 10. 3D Particle Bursts (Zero-allocation fixed pool read)
+            // 10. 3D Particle Bursts
             drawParticles(engine)
         }
 
@@ -298,17 +491,7 @@ class Neon3DRenderer {
 
         // 12. Beat Drop / Hit Edge Flash Overlay
         if (engine.screenFlashAlpha > 0.01f) {
-            val center = Offset(w * 0.5f, h * 0.5f)
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        Color.Transparent,
-                        engine.screenFlashColor.copy(alpha = engine.screenFlashAlpha * 0.75f)
-                    ),
-                    center = center,
-                    radius = maxOf(w, h) * 0.72f
-                )
-            )
+            drawRect(brush = getOrBuildFlashBrush(engine.screenFlashColor, engine.screenFlashAlpha, w, h))
         }
     }
 
@@ -362,7 +545,7 @@ class Neon3DRenderer {
         drawPath(
             path = hexPath,
             color = palette.primaryNeon.copy(alpha = 0.25f + bass * 0.25f),
-            style = Stroke(width = 14f + bass * 10f, join = StrokeJoin.Round)
+            style = getRoundJoinStroke(14f + bass * 10f)
         )
         drawPath(path = hexPath, color = palette.primaryNeon.copy(alpha = 0.9f), style = strokeHexCore)
         drawPath(path = hexPath, color = Color.White.copy(alpha = 0.85f), style = strokeHexWhite)
@@ -508,18 +691,18 @@ class Neon3DRenderer {
         drawPath(
             path = palmPath,
             color = palette.palmTrunk.copy(alpha = fade * (0.28f + bass * 0.15f)),
-            style = Stroke(width = trunkWidth * 2.4f, cap = StrokeCap.Round)
+            style = getRoundCapStroke(trunkWidth * 2.4f)
         )
         drawPath(
             path = palmPath,
             color = palette.palmTrunk.copy(alpha = fade * 0.95f),
-            style = Stroke(width = trunkWidth, cap = StrokeCap.Round)
+            style = getRoundCapStroke(trunkWidth)
         )
 
         val frondRadius = pPalmTop.scale * (2.15f + bass * 0.16f)
         val leafStroke = (pPalmTop.scale * 0.11f).coerceIn(1.2f, 6.5f)
-        val leafGlowStroke = Stroke(width = leafStroke * 2.6f, cap = StrokeCap.Round)
-        val leafCoreStroke = Stroke(width = leafStroke, cap = StrokeCap.Round)
+        val leafGlowStroke = getRoundCapStroke(leafStroke * 2.6f)
+        val leafCoreStroke = getRoundCapStroke(leafStroke)
         val leafGlowColor = palette.palmLeaf.copy(alpha = fade * 0.26f)
         val leafCoreColor = palette.palmLeaf.copy(alpha = fade * 0.92f)
 
@@ -567,6 +750,7 @@ class Neon3DRenderer {
             tile.specialType == TileSpecialType.BONUS_DIAMOND -> Color(0xFFFFD166)
             tile.specialType == TileSpecialType.SHIELD_HEART -> Color(0xFF00FF9D)
             tile.specialType == TileSpecialType.MOVING -> palette.accentGlow
+            tile.beatSpanFromPrev <= 0.65f -> palette.secondaryNeon
             else -> palette.primaryNeon
         }
 
@@ -590,12 +774,12 @@ class Neon3DRenderer {
                 drawPath(
                     path = ripplePath,
                     color = edgeColor.copy(alpha = rAlpha * 0.4f),
-                    style = Stroke(width = 10f * (1f - r) + 2f, join = StrokeJoin.Round)
+                    style = getRoundJoinStroke(10f * (1f - r) + 2f)
                 )
                 drawPath(
                     path = ripplePath,
                     color = Color.White.copy(alpha = rAlpha),
-                    style = Stroke(width = 3.5f * (1f - r) + 1f, join = StrokeJoin.Round)
+                    style = getRoundJoinStroke(3.5f * (1f - r) + 1f)
                 )
             }
         }
@@ -625,7 +809,6 @@ class Neon3DRenderer {
             else palette.tileFill.copy(alpha = distFade * 0.78f)
         )
 
-        // Highlight glass sheen (lightweight solid translucent pass instead of per-tile gradient brush)
         drawPath(
             path = tilePath,
             color = Color.White.copy(alpha = distFade * (if (tile.isHit) 0.16f else 0.07f))
@@ -636,12 +819,12 @@ class Neon3DRenderer {
         drawPath(
             path = tilePath,
             color = edgeColor.copy(alpha = distFade * (0.28f + bass * 0.22f)),
-            style = Stroke(width = glowWidth, join = StrokeJoin.Round)
+            style = getRoundJoinStroke(glowWidth)
         )
         drawPath(
             path = tilePath,
             color = edgeColor.copy(alpha = distFade * 0.96f),
-            style = Stroke(width = coreWidth, join = StrokeJoin.Round)
+            style = getRoundJoinStroke(coreWidth)
         )
 
         // Center Glowing Diamond
@@ -673,7 +856,7 @@ class Neon3DRenderer {
             drawPath(
                 path = diamondPath,
                 color = Color.White.copy(alpha = distFade * 0.9f),
-                style = Stroke(width = (coreWidth * 0.7f).coerceAtLeast(1f), join = StrokeJoin.Round)
+                style = getRoundJoinStroke((coreWidth * 0.7f).coerceAtLeast(1f))
             )
         }
 
@@ -748,7 +931,7 @@ class Neon3DRenderer {
         val ballRim = skin.rimColor ?: palette.secondaryNeon
 
         if (!engine.isFalling && projectInto(engine.ballX, 0.02f, engine.ballZ, pShadow)) {
-            val heightRatio = (1f - engine.ballY / (RhythmWorldEngine.JUMP_HEIGHT * 1.2f)).coerceIn(0.25f, 1f)
+            val heightRatio = (1f - engine.ballY / (RhythmWorldEngine.JUMP_HEIGHT * 1.25f)).coerceIn(0.25f, 1f)
             val sr = (pShadow.scale * RhythmWorldEngine.BALL_RADIUS * heightRatio * 1.15f).coerceIn(4f, 46f)
             drawCircle(
                 color = ballGlow.copy(alpha = 0.32f * heightRatio),
@@ -759,106 +942,109 @@ class Neon3DRenderer {
 
         if (!projectInto(engine.ballX, engine.ballY + RhythmWorldEngine.BALL_RADIUS, engine.ballZ, pBall)) return
         val r = (pBall.scale * RhythmWorldEngine.BALL_RADIUS).coerceIn(8f, 64f)
-        val center = Offset(pBall.sx, pBall.sy)
+        val cx = pBall.sx
+        val cy = pBall.sy
+        val squashY = engine.ballSquashY.coerceIn(0.68f, 1.18f)
+        val squashX = (2f - squashY).coerceIn(0.84f, 1.32f)
 
-        // Wide outer neon bloom
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(
-                    ballGlow.copy(alpha = 0.68f + engine.bassEnergy * 0.25f),
-                    ballRim.copy(alpha = 0.28f),
-                    Color.Transparent
-                ),
-                center = center,
-                radius = r * 2.55f
-            ),
-            radius = r * 2.55f,
-            center = center
-        )
+        withTransform({
+            translate(left = cx, top = cy)
+            if (abs(engine.ballBankAngleDeg) > 0.2f) {
+                rotate(degrees = engine.ballBankAngleDeg, pivot = Offset.Zero)
+            }
+            if (abs(squashY - 1f) > 0.005f) {
+                scale(scaleX = squashX, scaleY = squashY, pivot = Offset.Zero)
+            }
+        }) {
+            // Wide outer neon bloom (cached Brush centered at Offset.Zero)
+            drawCircle(
+                brush = getOrBuildBallBloomBrush(ballGlow, ballRim, engine.bassEnergy, r),
+                radius = r * 2.55f,
+                center = Offset.Zero
+            )
 
-        // VIP Skin Aura Behind/Around Ball
-        when (skin.effect) {
-            BallVisualEffect.SOLAR_CORONA -> {
-                val spin = engine.worldTime * 3.2f
-                for (i in 0 until 8) {
-                    val a = spin + i * (PI.toFloat() / 4f)
-                    val flareLen = r * (1.35f + 0.35f * sin(engine.worldTime * 9f + i) + engine.bassEnergy * 0.35f)
-                    drawLine(
-                        color = Color(0xFFFFD166).copy(alpha = 0.85f),
-                        start = Offset(center.x + cos(a) * r * 0.8f, center.y + sin(a) * r * 0.8f),
-                        end = Offset(center.x + cos(a) * flareLen, center.y + sin(a) * flareLen),
-                        strokeWidth = (r * 0.14f).coerceAtLeast(2.2f),
-                        cap = StrokeCap.Round
+            // VIP Skin Aura Behind Ball
+            when (skin.effect) {
+                BallVisualEffect.SOLAR_CORONA -> {
+                    val spin = engine.worldTime * 3.2f
+                    val flareStroke = (r * 0.14f).coerceAtLeast(2.2f)
+                    for (i in 0 until 8) {
+                        val a = spin + i * (PI.toFloat() / 4f)
+                        val flareLen = r * (1.35f + 0.35f * sin(engine.worldTime * 9f + i) + engine.bassEnergy * 0.35f)
+                        val ca = cos(a)
+                        val sa = sin(a)
+                        drawLine(
+                            color = Color(0xFFFFD166).copy(alpha = 0.85f),
+                            start = Offset(ca * r * 0.8f, sa * r * 0.8f),
+                            end = Offset(ca * flareLen, sa * flareLen),
+                            strokeWidth = flareStroke,
+                            cap = StrokeCap.Round
+                        )
+                    }
+                }
+                BallVisualEffect.EMERALD_DRAGON_AURA -> {
+                    val auraR = r * (1.42f + engine.bassEnergy * 0.28f)
+                    diamondPath.reset()
+                    diamondPath.moveTo(0f, -auraR)
+                    diamondPath.lineTo(auraR, 0f)
+                    diamondPath.lineTo(0f, auraR)
+                    diamondPath.lineTo(-auraR, 0f)
+                    diamondPath.close()
+                    drawPath(
+                        path = diamondPath,
+                        color = Color(0xFF00FF9D).copy(alpha = 0.72f),
+                        style = getRoundJoinStroke((r * 0.12f).coerceAtLeast(2f))
                     )
                 }
+                else -> Unit
             }
-            BallVisualEffect.EMERALD_DRAGON_AURA -> {
-                val auraR = r * (1.42f + engine.bassEnergy * 0.28f)
-                diamondPath.reset()
-                diamondPath.moveTo(center.x, center.y - auraR)
-                diamondPath.lineTo(center.x + auraR, center.y)
-                diamondPath.lineTo(center.x, center.y + auraR)
-                diamondPath.lineTo(center.x - auraR, center.y)
-                diamondPath.close()
-                drawPath(
-                    path = diamondPath,
-                    color = Color(0xFF00FF9D).copy(alpha = 0.72f),
-                    style = Stroke(width = (r * 0.12f).coerceAtLeast(2f), join = StrokeJoin.Round)
-                )
-            }
-            else -> Unit
-        }
 
-        // 3D Lit Sphere Body
-        val highlight = Offset(center.x - r * 0.28f, center.y - r * 0.3f)
-        drawCircle(
-            brush = Brush.radialGradient(
-                colors = listOf(Color.White, ballCore, ballGlow, ballRim),
-                center = highlight,
-                radius = r * 1.35f
-            ),
-            radius = r,
-            center = center
-        )
+            // 3D Lit Sphere Body (cached Brush centered at Offset.Zero)
+            drawCircle(
+                brush = getOrBuildBallBodyBrush(ballCore, ballGlow, ballRim, r),
+                radius = r,
+                center = Offset.Zero
+            )
 
-        // Crisp neon equatorial rim
-        drawCircle(
-            color = Color.White.copy(alpha = 0.75f),
-            radius = r * 0.96f,
-            center = center,
-            style = Stroke(width = (r * 0.08f).coerceAtLeast(1.5f))
-        )
+            // Crisp neon equatorial rim
+            drawCircle(
+                color = Color.White.copy(alpha = 0.75f),
+                radius = r * 0.96f,
+                center = Offset.Zero,
+                style = getPlainStroke((r * 0.08f).coerceAtLeast(1.5f))
+            )
 
-        // VIP Skin Foreground Orbital Rings
-        when (skin.effect) {
-            BallVisualEffect.CYBER_PRISM_RINGS -> {
-                val deg = (engine.worldTime * 110f) % 360f
-                withTransform({ rotate(degrees = deg, pivot = center) }) {
-                    drawOval(
-                        color = Color(0xFF00F5FF).copy(alpha = 0.9f),
-                        topLeft = Offset(center.x - r * 1.48f, center.y - r * 0.48f),
-                        size = Size(r * 2.96f, r * 0.96f),
-                        style = Stroke(width = (r * 0.1f).coerceAtLeast(2f))
+            // VIP Skin Foreground Orbital Rings
+            when (skin.effect) {
+                BallVisualEffect.CYBER_PRISM_RINGS -> {
+                    val deg = (engine.worldTime * 110f) % 360f
+                    withTransform({ rotate(degrees = deg, pivot = Offset.Zero) }) {
+                        drawOval(
+                            color = Color(0xFF00F5FF).copy(alpha = 0.9f),
+                            topLeft = Offset(-r * 1.48f, -r * 0.48f),
+                            size = Size(r * 2.96f, r * 0.96f),
+                            style = getPlainStroke((r * 0.1f).coerceAtLeast(2f))
+                        )
+                    }
+                    withTransform({ rotate(degrees = -deg * 1.25f + 60f, pivot = Offset.Zero) }) {
+                        drawOval(
+                            color = Color(0xFFFF1E8E).copy(alpha = 0.9f),
+                            topLeft = Offset(-r * 1.42f, -r * 0.44f),
+                            size = Size(r * 2.84f, r * 0.88f),
+                            style = getPlainStroke((r * 0.09f).coerceAtLeast(1.8f))
+                        )
+                    }
+                }
+                BallVisualEffect.STARLIGHT_HALO -> {
+                    drawCircle(
+                        color = Color(0xFF00F5FF).copy(alpha = 0.65f + engine.bassEnergy * 0.3f),
+                        radius = r * (1.28f + engine.bassEnergy * 0.14f),
+                        center = Offset.Zero,
+                        style = getPlainStroke((r * 0.09f).coerceAtLeast(1.6f))
                     )
                 }
-                withTransform({ rotate(degrees = -deg * 1.25f + 60f, pivot = center) }) {
-                    drawOval(
-                        color = Color(0xFFFF1E8E).copy(alpha = 0.9f),
-                        topLeft = Offset(center.x - r * 1.42f, center.y - r * 0.44f),
-                        size = Size(r * 2.84f, r * 0.88f),
-                        style = Stroke(width = (r * 0.09f).coerceAtLeast(1.8f))
-                    )
-                }
+                else -> Unit
             }
-            BallVisualEffect.STARLIGHT_HALO -> {
-                drawCircle(
-                    color = Color(0xFF00F5FF).copy(alpha = 0.65f + engine.bassEnergy * 0.3f),
-                    radius = r * (1.28f + engine.bassEnergy * 0.14f),
-                    center = center,
-                    style = Stroke(width = (r * 0.09f).coerceAtLeast(1.6f))
-                )
-            }
-            else -> Unit
         }
     }
 
@@ -899,20 +1085,30 @@ class Neon3DRenderer {
             for (i in 0 until popups.size) {
                 val pop = popups[i]
                 val progress = (pop.age / pop.duration).coerceIn(0f, 1f)
-                val alpha = if (progress < 0.15f) progress / 0.15f else (1f - (progress - 0.15f) / 0.85f)
+                val alpha = (if (progress < 0.15f) progress / 0.15f else (1f - (progress - 0.15f) / 0.85f)).coerceIn(0f, 1f)
                 val rise = progress * (if (pop.isMajor) 130f else 95f)
                 val baseY = (if (pop.isMajor) h * 0.36f else h * 0.56f) - rise
                 val popScale = if (progress < 0.18f) 0.75f + (progress / 0.18f) * 0.45f else 1.2f - progress * 0.2f
 
-                popupMainPaint.textSize = (if (pop.isMajor) 62f else 48f) * popScale
-                popupMainPaint.color = pop.color.copy(alpha = alpha.coerceIn(0f, 1f)).toArgb()
-                popupMainPaint.setShadowLayer(22f, 0f, 0f, pop.color.copy(alpha = alpha * 0.9f).toArgb())
+                val mainSize = (if (pop.isMajor) 62f else 48f) * popScale
+                popupGlowPaint.textSize = mainSize
+                popupGlowPaint.strokeWidth = mainSize * 0.14f
+                popupGlowPaint.color = pop.color.copy(alpha = alpha * 0.42f).toArgb()
+                nativeCanvas.drawText(pop.text, w * 0.5f, baseY, popupGlowPaint)
+
+                popupMainPaint.textSize = mainSize
+                popupMainPaint.color = pop.color.copy(alpha = alpha).toArgb()
                 nativeCanvas.drawText(pop.text, w * 0.5f, baseY, popupMainPaint)
 
                 if (!pop.subText.isNullOrBlank()) {
-                    popupSubPaint.textSize = (if (pop.isMajor) 36f else 32f) * popScale
-                    popupSubPaint.color = Color.White.copy(alpha = alpha.coerceIn(0f, 1f)).toArgb()
-                    popupSubPaint.setShadowLayer(14f, 0f, 0f, pop.color.copy(alpha = alpha * 0.8f).toArgb())
+                    val subSize = (if (pop.isMajor) 36f else 32f) * popScale
+                    popupGlowPaint.textSize = subSize
+                    popupGlowPaint.strokeWidth = subSize * 0.12f
+                    popupGlowPaint.color = pop.color.copy(alpha = alpha * 0.35f).toArgb()
+                    nativeCanvas.drawText(pop.subText, w * 0.5f, baseY + 46f * popScale, popupGlowPaint)
+
+                    popupSubPaint.textSize = subSize
+                    popupSubPaint.color = Color.White.copy(alpha = alpha).toArgb()
                     nativeCanvas.drawText(pop.subText, w * 0.5f, baseY + 46f * popScale, popupSubPaint)
                 }
             }

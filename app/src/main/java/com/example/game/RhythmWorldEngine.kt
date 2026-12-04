@@ -1,6 +1,7 @@
 package com.example.game
 
 import androidx.compose.ui.graphics.Color
+import com.example.audio.MelodyJumpHint
 import com.example.audio.RhythmAudioCoordinator
 import com.example.data.BallSkin
 import com.example.data.CustomSongMetadata
@@ -11,14 +12,17 @@ import com.example.data.WorldSkin
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.floor
 import kotlin.math.sin
+import kotlin.math.sqrt
 import kotlin.random.Random
 
 /**
- * Memory-optimized 60 FPS 3D Neon Rhythm simulation engine.
- * Uses pre-allocated ring buffers for comet trail and fixed object pools for 3D particles
- * to minimize GC churn and sustain smooth 60 FPS performance.
+ * Memory-optimized 60/120 FPS 3D Neon Rhythm simulation engine.
+ * Synchronizes parabolic gravity jump arcs and tile cadence directly to the audible
+ * melody & phase-locked audio clock, using frame-rate-independent exponential damping
+ * and zero-allocation ring buffers / object pools.
  */
 class RhythmWorldEngine(
     private val audioCoordinator: RhythmAudioCoordinator
@@ -28,7 +32,7 @@ class RhythmWorldEngine(
         const val LANE_LIMIT = 2.65f
         const val JUMP_HEIGHT = 2.15f
         const val BALL_RADIUS = 0.44f
-        const val VISIBLE_TILES_AHEAD = 22
+        const val VISIBLE_BEATS_AHEAD = 22.0
         const val PALM_SPACING = 11.5f
         const val PALM_COUNT_PER_SIDE = 14
         const val TRAIL_CAPACITY = 26
@@ -55,6 +59,10 @@ class RhythmWorldEngine(
         private set
     var ballZ: Float = 0f
         private set
+    var ballSquashY: Float = 1f
+        private set
+    var ballBankAngleDeg: Float = 0f
+        private set
     var ballFallVelocity: Float = 0f
         private set
     var isFalling: Boolean = false
@@ -62,6 +70,8 @@ class RhythmWorldEngine(
     private var fallTimer: Float = 0f
 
     var cameraX: Float = 0f
+        private set
+    var cameraYOffset: Float = 0f
         private set
     var cameraZ: Float = -6.8f
         private set
@@ -100,7 +110,7 @@ class RhythmWorldEngine(
         private set
 
     // Zero-allocation fixed pools & ring buffers for ultra-low memory churn
-    val tiles = ArrayList<NeonTile>(36)
+    val tiles = ArrayList<NeonTile>(44)
     val trailRing = Array(TRAIL_CAPACITY) { TrailPoint() }
     var trailHead: Int = 0
         private set
@@ -139,13 +149,21 @@ class RhythmWorldEngine(
         private set
     var survivalSecondsFloat: Float = 0f
         private set
+    private var lastPublishedSurvivalSec: Int = 0
     var hasDraggedOnce: Boolean = false
         private set
     var earnedGemsThisRun: Int = 0
         private set
 
-    private var nextTileBeatIndex: Int = 0
-    private var lastEvaluatedBeat: Int = 0
+    // Incremented only when HUD-visible fields change so Compose skips idle syncs
+    var hudVersion: Int = 0
+        private set
+
+    private var nextTileId: Int = 0
+    private var nextTileBeatPos: Double = 0.0
+    private var prevTileBeatSpan: Float = 1.0f
+    private var consecutiveFastHops: Int = 0
+    private var lastDemoEvaluatedTileId: Int = 0
     private var lastGeneratedX: Float = 0f
     private var lastAudioDropCount: Int = 0
     private var lastMixTrack: SongTrack = SongTrack.CYBER_PHONK
@@ -175,6 +193,7 @@ class RhythmWorldEngine(
         } else {
             activePalette = NeonThemePalette.allThemes[currentThemeIdx % NeonThemePalette.allThemes.size]
         }
+        hudVersion++
     }
 
     private fun initStars() {
@@ -237,18 +256,25 @@ class RhythmWorldEngine(
         targetBallX = 0f
         ballY = 0f
         ballZ = 0f
+        ballSquashY = 1f
+        ballBankAngleDeg = 0f
         cameraX = 0f
+        cameraYOffset = 0f
         cameraZ = -6.8f
         demoBeatPos = 0.0
         tiles.clear()
         clearPools()
-        nextTileBeatIndex = 0
-        lastEvaluatedBeat = 0
+        nextTileId = 0
+        nextTileBeatPos = 0.0
+        prevTileBeatSpan = 1.0f
+        consecutiveFastHops = 0
+        lastDemoEvaluatedTileId = 0
         lastGeneratedX = 0f
         patternStepsRemaining = 0
         initPalms(-4f)
-        ensureTilesAhead(0)
+        ensureTilesAhead(0.0, useMelodyHints = false)
         equippedWorldSkin.palette?.let { activePalette = it }
+        hudVersion++
     }
 
     fun startNewRun(
@@ -272,6 +298,7 @@ class RhythmWorldEngine(
         maxHearts = difficultyMode.startingHearts.coerceAtLeast(1)
         hearts = maxHearts
         survivalSecondsFloat = 0f
+        lastPublishedSurvivalSec = 0
         hasDraggedOnce = false
         isFalling = false
         fallTimer = 0f
@@ -280,7 +307,10 @@ class RhythmWorldEngine(
         targetBallX = 0f
         ballY = 0f
         ballZ = 0f
+        ballSquashY = 1f
+        ballBankAngleDeg = 0f
         cameraX = 0f
+        cameraYOffset = 0f
         cameraZ = -6.8f
         cameraShake = 0f
         cameraShakeOffsetX = 0f
@@ -291,8 +321,10 @@ class RhythmWorldEngine(
 
         tiles.clear()
         clearPools()
-        nextTileBeatIndex = 0
-        lastEvaluatedBeat = 0
+        nextTileId = 0
+        nextTileBeatPos = 0.0
+        prevTileBeatSpan = 1.0f
+        consecutiveFastHops = 0
         lastGeneratedX = 0f
         lastAudioDropCount = 0
         patternStepsRemaining = 0
@@ -303,13 +335,6 @@ class RhythmWorldEngine(
         themeLerp = 1f
         activePalette = equippedWorldSkin.palette ?: NeonThemePalette.allThemes[currentThemeIdx]
 
-        initPalms(-4f)
-        ensureTilesAhead(0)
-        tiles.firstOrNull()?.let {
-            it.isHit = true
-            it.pressDepth = 0.15f
-        }
-
         audioCoordinator.start(
             track = track,
             customSong = customSong,
@@ -317,16 +342,28 @@ class RhythmWorldEngine(
             muted = isMuted
         )
         lastMixTrack = audioCoordinator.activeBuiltInTrack
+
+        initPalms(-4f)
+        ensureTilesAhead(0.0, useMelodyHints = true)
+        tiles.firstOrNull()?.let {
+            it.isHit = true
+            it.evaluated = true
+            it.pressDepth = 0.15f
+        }
+
         phase = GamePhase.PLAYING
+        hudVersion++
     }
 
     fun setPaused(paused: Boolean) {
         if (phase == GamePhase.PLAYING && paused) {
             phase = GamePhase.PAUSED
             audioCoordinator.setPaused(true)
+            hudVersion++
         } else if (phase == GamePhase.PAUSED && !paused) {
             phase = GamePhase.PLAYING
             audioCoordinator.setPaused(false)
+            hudVersion++
         }
     }
 
@@ -337,21 +374,28 @@ class RhythmWorldEngine(
 
     fun setChillModeLive(enabled: Boolean) {
         isChillMode = enabled
+        hudVersion++
     }
 
     fun onHorizontalDrag(normalizedDeltaX: Float) {
         if (phase != GamePhase.PLAYING || isFalling) return
-        hasDraggedOnce = true
-        targetBallX = (targetBallX + normalizedDeltaX * 6.4f).coerceIn(-LANE_LIMIT - 0.55f, LANE_LIMIT + 0.55f)
+        if (!hasDraggedOnce) {
+            hasDraggedOnce = true
+            hudVersion++
+        }
+        targetBallX = (targetBallX + normalizedDeltaX * 6.5f).coerceIn(-LANE_LIMIT - 0.55f, LANE_LIMIT + 0.55f)
     }
 
     fun onKeyboardSteer(direction: Float, deltaSec: Float) {
         if (phase != GamePhase.PLAYING || isFalling) return
-        hasDraggedOnce = true
+        if (!hasDraggedOnce) {
+            hasDraggedOnce = true
+            hudVersion++
+        }
         targetBallX = (targetBallX + direction * 5.8f * deltaSec).coerceIn(-LANE_LIMIT - 0.55f, LANE_LIMIT + 0.55f)
     }
 
-    fun stepFrame(deltaSecRaw: Float) {
+    fun stepFrame(deltaSecRaw: Float, nowNanos: Long = System.nanoTime()) {
         // Track real FPS & jank frames before clamping dt
         if (deltaSecRaw > 0.032f && phase == GamePhase.PLAYING) {
             droppedFramesCount++
@@ -359,7 +403,7 @@ class RhythmWorldEngine(
         fpsAccumSec += deltaSecRaw.coerceIn(0.001f, 0.25f)
         fpsFrames++
         if (fpsAccumSec >= 0.5f) {
-            currentFps = (fpsFrames / fpsAccumSec).toInt().coerceIn(1, 120)
+            currentFps = (fpsFrames / fpsAccumSec).toInt().coerceIn(1, 144)
             fpsAccumSec = 0f
             fpsFrames = 0
         }
@@ -371,7 +415,7 @@ class RhythmWorldEngine(
             return
         }
 
-        // Update smooth theme color morphing (when using Dynamic Synthwave world)
+        // Smooth theme color morphing (when using Dynamic Synthwave world)
         if (equippedWorldSkin.palette == null && themeLerp < 1f) {
             themeLerp = (themeLerp + dt * 0.78f).coerceAtMost(1f)
             activePalette = NeonThemePalette.lerpPalette(
@@ -391,7 +435,7 @@ class RhythmWorldEngine(
 
         when (phase) {
             GamePhase.MENU -> stepMenuDemo(dt)
-            GamePhase.PLAYING -> stepPlaying(dt)
+            GamePhase.PLAYING -> stepPlaying(dt, nowNanos)
             GamePhase.GAME_OVER -> stepGameOverIdle(dt)
             GamePhase.PAUSED -> Unit
         }
@@ -404,44 +448,55 @@ class RhythmWorldEngine(
 
     private fun stepMenuDemo(dt: Float) {
         demoBeatPos += dt * 2.05
-        val beatFloor = floor(demoBeatPos).toInt()
-        val beatFrac = (demoBeatPos - beatFloor).toFloat()
+        ensureTilesAhead(demoBeatPos, useMelodyHints = false)
 
-        ensureTilesAhead(beatFloor)
+        val pair = findBracketingTilePair(demoBeatPos)
+        val fromTile = pair.first
+        val toTile = pair.second
+        val span = if (fromTile != null && toTile != null) {
+            (toTile.beatPos - fromTile.beatPos).coerceAtLeast(0.25)
+        } else {
+            1.0
+        }
+        val jumpFrac = if (fromTile != null && toTile != null) {
+            ((demoBeatPos - fromTile.beatPos) / span).toFloat().coerceIn(0f, 1f)
+        } else {
+            (demoBeatPos - floor(demoBeatPos)).toFloat()
+        }
 
-        val currentTile = findTileByBeat(beatFloor)
-        val nextTile = findTileByBeat(beatFloor + 1)
-        val fromX = currentTile?.currentX ?: 0f
-        val toX = nextTile?.currentX ?: fromX
-        ballX = fromX + (toX - fromX) * smoothStep(beatFrac)
-        ballY = sin(beatFrac * PI).toFloat() * JUMP_HEIGHT
+        val fromX = fromTile?.currentX ?: 0f
+        val toX = toTile?.currentX ?: fromX
+        ballX = fromX + (toX - fromX) * smoothStep(jumpFrac)
+        ballY = 4f * jumpFrac * (1f - jumpFrac) * JUMP_HEIGHT
         ballZ = demoBeatPos.toFloat() * TILE_SPACING
+        ballSquashY += (1f - ballSquashY) * (1f - exp(-14f * dt))
 
-        if (beatFloor > lastEvaluatedBeat) {
-            lastEvaluatedBeat = beatFloor
-            currentTile?.let {
-                it.isHit = true
-                it.isPerfectHit = true
-                it.pressDepth = 0.3f
-                it.rippleProgress = 0.01f
-            }
-            if (beatFloor > 0 && beatFloor % 28 == 0) {
+        if (fromTile != null && fromTile.beatIndex > lastDemoEvaluatedTileId) {
+            lastDemoEvaluatedTileId = fromTile.beatIndex
+            fromTile.isHit = true
+            fromTile.isPerfectHit = true
+            fromTile.pressDepth = 0.3f
+            fromTile.rippleProgress = 0.01f
+            ballSquashY = 0.76f
+            if (fromTile.beatIndex > 0 && fromTile.beatIndex % 28 == 0) {
                 cycleNextTheme(showDropBanner = false)
             }
         }
 
+        val beatFrac = (demoBeatPos - floor(demoBeatPos)).toFloat()
         bassEnergy = (0.25f + (1f - beatFrac) * (1f - beatFrac) * 0.55f).coerceIn(0f, 1f)
         midEnergy = (0.3f + 0.35f * sin(worldTime * 2.2f)).coerceIn(0f, 1f)
         hexagonRotation += dt * 0.35f
 
-        cameraX += (ballX * 0.38f - cameraX) * (dt * 6f).coerceAtMost(1f)
+        cameraX += (ballX * 0.38f - cameraX) * (1f - exp(-6.5f * dt))
+        cameraYOffset += (ballY * 0.10f - cameraYOffset) * (1f - exp(-5.5f * dt))
         cameraZ = ballZ - 6.8f
         appendTrailPoint()
-        pruneOldTiles(beatFloor)
+        pruneOldTiles(demoBeatPos)
     }
 
-    private fun stepPlaying(dt: Float) {
-        audioCoordinator.pollFrame(dt)
+    private fun stepPlaying(dt: Float, nowNanos: Long) {
+        val currentBeat = audioCoordinator.pollFrameAndGetBeat(dt, nowNanos)
         bassEnergy = audioCoordinator.bassEnergy
         midEnergy = audioCoordinator.midEnergy
         isBuildUp = audioCoordinator.isBuildUpPhase
@@ -463,6 +518,7 @@ class RhythmWorldEngine(
             val currentBuiltIn = audioCoordinator.activeBuiltInTrack
             if (currentBuiltIn != lastMixTrack) {
                 lastMixTrack = currentBuiltIn
+                hudVersion++
                 popups.add(
                     FloatingPopup(
                         text = "DJ MIX",
@@ -487,57 +543,93 @@ class RhythmWorldEngine(
                 phase = GamePhase.GAME_OVER
                 audioCoordinator.setPaused(true)
                 earnedGemsThisRun = (score / 120 + perfectHits / 3).coerceIn(5, 250)
+                hudVersion++
                 onGameOver?.invoke(score, maxCombo, survivalSecondsFloat.toInt(), perfectHits, earnedGemsThisRun)
             }
             return
         }
 
         survivalSecondsFloat += dt
-        ballX += (targetBallX - ballX) * (dt * 24f).coerceAtMost(1f)
-
-        val currentBeat = audioCoordinator.currentBeatPosition
-        val beatFloor = floor(currentBeat).toInt()
-        val beatFrac = (currentBeat - beatFloor).toFloat().coerceIn(0f, 1f)
-
-        ensureTilesAhead(beatFloor)
-
-        ballZ = currentBeat.toFloat() * TILE_SPACING
-        ballY = sin(beatFrac * PI).toFloat() * JUMP_HEIGHT
-
-        if (beatFloor > lastEvaluatedBeat) {
-            for (b in (lastEvaluatedBeat + 1)..beatFloor) {
-                evaluateTileLanding(b)
-                if (isFalling) break
-            }
-            lastEvaluatedBeat = beatFloor
+        val survivalSecInt = survivalSecondsFloat.toInt()
+        if (survivalSecInt != lastPublishedSurvivalSec) {
+            lastPublishedSurvivalSec = survivalSecInt
+            hudVersion++
         }
 
-        cameraX += (ballX * 0.42f - cameraX) * (dt * 7.5f).coerceAtMost(1f)
-        cameraZ = ballZ - 6.8f + bassEnergy * 0.28f
+        // Frame-rate independent exponential horizontal steering & lean banking
+        val prevBallX = ballX
+        val steerAlpha = 1f - exp(-28f * dt)
+        ballX += (targetBallX - ballX) * steerAlpha
+        val velX = ((ballX - prevBallX) / dt).coerceIn(-18f, 18f)
+        ballBankAngleDeg += ((velX * 1.45f) - ballBankAngleDeg) * (1f - exp(-16f * dt))
+        ballSquashY += (1f - ballSquashY) * (1f - exp(-15f * dt))
+
+        ensureTilesAhead(currentBeat, useMelodyHints = true)
+
+        // Evaluate any tiles whose musical beat timestamp has been reached
+        for (i in 0 until tiles.size) {
+            val tile = tiles[i]
+            if (!tile.evaluated && tile.beatIndex > 0 && tile.beatPos <= currentBeat) {
+                tile.evaluated = true
+                evaluateTileLanding(tile)
+                if (isFalling) break
+            }
+        }
+
+        // Compute parabolic gravity jump arc locked cleanly between [prevTile, nextTile]
+        val pair = findBracketingTilePair(currentBeat)
+        val fromTile = pair.first
+        val toTile = pair.second
+        val arcHeight: Float
+        val jumpProgress: Float
+        if (fromTile != null && toTile != null) {
+            val span = (toTile.beatPos - fromTile.beatPos).coerceAtLeast(0.25)
+            jumpProgress = ((currentBeat - fromTile.beatPos) / span).toFloat().coerceIn(0f, 1f)
+            arcHeight = (JUMP_HEIGHT * sqrt(span.toFloat())).coerceIn(JUMP_HEIGHT * 0.68f, JUMP_HEIGHT * 1.32f)
+        } else {
+            jumpProgress = (currentBeat - floor(currentBeat)).toFloat().coerceIn(0f, 1f)
+            arcHeight = JUMP_HEIGHT
+        }
+
+        ballZ = currentBeat.toFloat() * TILE_SPACING
+        ballY = 4f * jumpProgress * (1f - jumpProgress) * arcHeight
+
+        // Smooth frame-rate-independent camera follow
+        cameraX += (ballX * 0.42f - cameraX) * (1f - exp(-8.5f * dt))
+        cameraYOffset += (ballY * 0.12f - cameraYOffset) * (1f - exp(-6.5f * dt))
+        cameraZ = ballZ - 6.8f + bassEnergy * 0.24f
 
         appendTrailPoint()
-        pruneOldTiles(beatFloor)
+        pruneOldTiles(currentBeat)
     }
 
     private fun stepGameOverIdle(dt: Float) {
-        bassEnergy *= (1f - dt * 3f).coerceAtLeast(0f)
-        midEnergy *= (1f - dt * 3f).coerceAtLeast(0f)
+        val decay = exp(-3f * dt)
+        bassEnergy *= decay
+        midEnergy *= decay
         hexagonRotation += dt * 0.15f
     }
 
-    private fun findTileByBeat(beatIndex: Int): NeonTile? {
+    /** Zero-allocation lookup for the two tiles bracketing [beatPos]. */
+    private fun findBracketingTilePair(beatPos: Double): Pair<NeonTile?, NeonTile?> {
+        var fromTile: NeonTile? = null
+        var toTile: NeonTile? = null
         for (i in 0 until tiles.size) {
             val t = tiles[i]
-            if (t.beatIndex == beatIndex) return t
+            if (t.beatPos <= beatPos) {
+                fromTile = t
+            } else {
+                toTile = t
+                break
+            }
         }
-        return null
+        return Pair(fromTile, toTile)
     }
 
-    private fun evaluateTileLanding(beatIndex: Int) {
-        val tile = findTileByBeat(beatIndex) ?: return
+    private fun evaluateTileLanding(tile: NeonTile) {
         val dx = abs(ballX - tile.currentX)
-        val perfectRadius = tile.halfWidth * 0.42f
-        val hitRadius = tile.halfWidth * 1.12f
+        val perfectRadius = tile.halfWidth * 0.44f
+        val hitRadius = tile.halfWidth * 1.14f
 
         if (dx <= hitRadius) {
             val isPerfect = dx <= perfectRadius
@@ -546,6 +638,7 @@ class RhythmWorldEngine(
             tile.pressDepth = if (isPerfect) 0.44f else 0.28f
             tile.pressVelocity = 0f
             tile.rippleProgress = 0.01f
+            ballSquashY = if (isPerfect) 0.72f else 0.80f
 
             tilesLanded++
             combo++
@@ -585,10 +678,13 @@ class RhythmWorldEngine(
             }
 
             score += earned
+            hudVersion++
+
+            // Trigger scale-locked musical landing accent on every landing
+            audioCoordinator.triggerLandingAccent(isPerfect = isPerfect, combo = combo)
 
             if (isPerfect) {
                 perfectHits++
-                audioCoordinator.triggerPerfectChime(combo)
                 spawnLandingParticles(tile.currentX, 0.1f, tile.z, isPerfect = true)
                 val isMilestone = combo % 25 == 0 && combo > 0
                 val comboLabel = if (combo >= 5) "x$combo" else null
@@ -607,11 +703,11 @@ class RhythmWorldEngine(
                 } else if (tile.specialType == TileSpecialType.BONUS_DIAMOND || tile.specialType == TileSpecialType.SHIELD_HEART) {
                     triggerCameraShake(trauma = 0.44f, fovKick = 0.35f)
                 } else {
-                    triggerCameraShake(trauma = 0.26f, fovKick = 0.18f)
+                    triggerCameraShake(trauma = 0.24f, fovKick = 0.16f)
                 }
             } else {
                 spawnLandingParticles(tile.currentX, 0.1f, tile.z, isPerfect = false)
-                triggerCameraShake(trauma = 0.16f, fovKick = 0.08f)
+                triggerCameraShake(trauma = 0.14f, fovKick = 0.08f)
                 popups.add(
                     FloatingPopup(
                         text = "GOOD",
@@ -631,8 +727,10 @@ class RhythmWorldEngine(
                 combo = 0
                 targetBallX = tile.currentX
                 ballX = (ballX + tile.currentX) * 0.5f
+                ballSquashY = 0.78f
                 tile.isHit = true
                 tile.rippleProgress = 0.01f
+                hudVersion++
                 triggerCameraShake(trauma = 0.45f, fovKick = 0.3f)
                 screenFlashColor = Color(0xFF00FF9D)
                 screenFlashAlpha = 0.25f
@@ -649,8 +747,10 @@ class RhythmWorldEngine(
                 combo = 0
                 targetBallX = tile.currentX
                 ballX = tile.currentX
+                ballSquashY = 0.72f
                 tile.isHit = true
                 tile.rippleProgress = 0.01f
+                hudVersion++
                 triggerCameraShake(trauma = 0.86f, fovKick = 0.65f)
                 screenFlashColor = Color(0xFFFF3366)
                 screenFlashAlpha = 0.38f
@@ -669,6 +769,7 @@ class RhythmWorldEngine(
                 isFalling = true
                 fallTimer = 0f
                 ballFallVelocity = -3.5f
+                hudVersion++
                 triggerCameraShake(trauma = 1.0f, fovKick = 0.75f)
                 screenFlashColor = Color(0xFFFF1E56)
                 screenFlashAlpha = 0.45f
@@ -687,6 +788,7 @@ class RhythmWorldEngine(
             screenFlashColor = activePalette.primaryNeon
         }
         screenFlashAlpha = if (showDropBanner) 0.34f else 0.18f
+        hudVersion++
 
         if (showDropBanner && phase == GamePhase.PLAYING) {
             val bannerTheme = if (equippedWorldSkin.palette != null) {
@@ -706,28 +808,71 @@ class RhythmWorldEngine(
         }
     }
 
-    private fun ensureTilesAhead(currentBeat: Int) {
-        val targetBeat = currentBeat + VISIBLE_TILES_AHEAD
-        while (nextTileBeatIndex <= targetBeat) {
-            tiles.add(generateNextTile(nextTileBeatIndex))
-            nextTileBeatIndex++
+    private fun ensureTilesAhead(currentBeat: Double, useMelodyHints: Boolean) {
+        val targetBeat = currentBeat + VISIBLE_BEATS_AHEAD
+        while (nextTileBeatPos <= targetBeat) {
+            val tileBeatPos = nextTileBeatPos
+            val hint = if (useMelodyHints && nextTileId >= 3) {
+                audioCoordinator.getMelodyJumpHint(tileBeatPos)
+            } else {
+                MelodyJumpHint(beatStep = 1.0, pitchContour = 0f, isMelodyBurst = false)
+            }
+
+            // Cap consecutive 0.5-beat melody hops to keep pacing readable & satisfying
+            val rawStep = hint.beatStep
+            val chosenStep = if (rawStep < 0.75) {
+                val frac = (tileBeatPos - floor(tileBeatPos)).toFloat()
+                if (abs(frac - 0.5f) < 0.12f) {
+                    consecutiveFastHops = 0
+                    0.5 // Complete the half-beat pair back to integer beat
+                } else if (consecutiveFastHops < 2) {
+                    consecutiveFastHops++
+                    0.5
+                } else {
+                    consecutiveFastHops = 0
+                    1.0
+                }
+            } else {
+                consecutiveFastHops = 0
+                rawStep
+            }
+
+            tiles.add(
+                generateNextTile(
+                    tileId = nextTileId,
+                    beatPos = tileBeatPos,
+                    spanFromPrev = prevTileBeatSpan,
+                    pitchContour = hint.pitchContour
+                )
+            )
+            nextTileId++
+            prevTileBeatSpan = chosenStep.toFloat()
+            nextTileBeatPos += chosenStep
         }
     }
 
-    private fun generateNextTile(beatIndex: Int): NeonTile {
+    private fun generateNextTile(
+        tileId: Int,
+        beatPos: Double,
+        spanFromPrev: Float,
+        pitchContour: Float
+    ): NeonTile {
         val baseHalfWidth = 1.08f * difficulty.tileWidthMultiplier
-        val tileLength = 2.55f
+        val isFastHop = spanFromPrev <= 0.65f
+        val tileLength = if (isFastHop) 1.98f else 2.55f
 
-        if (beatIndex <= 2) {
+        if (tileId <= 2) {
             lastGeneratedX = 0f
             return NeonTile(
-                beatIndex = beatIndex,
+                beatIndex = tileId,
                 baseX = 0f,
                 currentX = 0f,
-                z = beatIndex * TILE_SPACING,
+                z = beatPos.toFloat() * TILE_SPACING,
                 halfWidth = baseHalfWidth * 1.18f,
                 length = tileLength,
-                specialType = TileSpecialType.STANDARD
+                specialType = TileSpecialType.STANDARD,
+                beatPos = beatPos,
+                beatSpanFromPrev = spanFromPrev
             )
         }
 
@@ -738,11 +883,12 @@ class RhythmWorldEngine(
         }
         patternStepsRemaining--
 
-        val dropBoost = if (audioCoordinator.isDropPhase) 1.28f else 1.0f
-        val nextX = when (patternType) {
-            0 -> (sin(beatIndex * 0.55f) * 2.05f * dropBoost).coerceIn(-LANE_LIMIT, LANE_LIMIT)
+        val dropBoost = if (audioCoordinator.isDropPhase) 1.24f else 1.0f
+        val melodyBias = pitchContour * 1.15f
+        val rawNextX = when (patternType) {
+            0 -> (sin(beatPos.toFloat() * 0.55f) * 2.0f * dropBoost + melodyBias * 0.35f).coerceIn(-LANE_LIMIT, LANE_LIMIT)
             1 -> {
-                val step = (1.15f + rng.nextFloat() * 0.75f) * dropBoost
+                val step = (1.1f + rng.nextFloat() * 0.7f) * dropBoost
                 val candidate = lastGeneratedX + zigzagDir * step
                 if (abs(candidate) > LANE_LIMIT) {
                     zigzagDir = -zigzagDir
@@ -752,28 +898,35 @@ class RhythmWorldEngine(
                 }
             }
             2 -> {
-                val target = if (beatIndex % 2 == 0) 1.75f else -1.75f
-                (target * (0.75f + rng.nextFloat() * 0.35f)).coerceIn(-LANE_LIMIT, LANE_LIMIT)
+                val dir = if (abs(pitchContour) > 0.25f) {
+                    if (pitchContour > 0f) 1f else -1f
+                } else if (tileId % 2 == 0) 1f else -1f
+                (dir * (1.35f + rng.nextFloat() * 0.55f)).coerceIn(-LANE_LIMIT, LANE_LIMIT)
             }
             else -> {
-                val delta = (rng.nextFloat() * 2f - 1f) * 1.85f * dropBoost
+                val delta = (rng.nextFloat() * 2f - 1f) * 1.65f * dropBoost + melodyBias * 0.45f
                 (lastGeneratedX + delta).coerceIn(-LANE_LIMIT, LANE_LIMIT)
             }
         }
+
+        // Constrain lateral jump distance during fast 0.5-beat melody hops so every tile is smoothly reachable
+        val maxLateralStep = if (isFastHop) 1.18f else 2.45f
+        val nextX = (lastGeneratedX + (rawNextX - lastGeneratedX).coerceIn(-maxLateralStep, maxLateralStep))
+            .coerceIn(-LANE_LIMIT, LANE_LIMIT)
         lastGeneratedX = nextX
 
         var specialType = TileSpecialType.STANDARD
         var moveAmp = 0f
         var moveSpd = 0f
 
-        val allowMoving = beatIndex > 12 && rng.nextFloat() < (if (audioCoordinator.isDropPhase) 0.22f else 0.13f)
+        val allowMoving = tileId > 12 && !isFastHop && rng.nextFloat() < (if (audioCoordinator.isDropPhase) 0.20f else 0.12f)
         if (allowMoving) {
             specialType = TileSpecialType.MOVING
-            moveAmp = 0.72f + rng.nextFloat() * 0.45f
-            moveSpd = 1.9f + rng.nextFloat() * 1.1f
-        } else if (beatIndex > 18 && beatIndex % 28 == 0 && !isChillMode) {
+            moveAmp = 0.70f + rng.nextFloat() * 0.42f
+            moveSpd = 1.8f + rng.nextFloat() * 1.0f
+        } else if (tileId > 18 && tileId % 28 == 0 && !isChillMode) {
             specialType = TileSpecialType.SHIELD_HEART
-        } else if (beatIndex > 8 && beatIndex % 11 == 0) {
+        } else if (tileId > 8 && tileId % 11 == 0) {
             specialType = TileSpecialType.BONUS_DIAMOND
         }
 
@@ -784,13 +937,15 @@ class RhythmWorldEngine(
         }
 
         return NeonTile(
-            beatIndex = beatIndex,
+            beatIndex = tileId,
             baseX = clampedBaseX,
             currentX = clampedBaseX,
-            z = beatIndex * TILE_SPACING,
-            halfWidth = baseHalfWidth,
+            z = beatPos.toFloat() * TILE_SPACING,
+            halfWidth = if (isFastHop) baseHalfWidth * 1.06f else baseHalfWidth,
             length = tileLength,
             specialType = specialType,
+            beatPos = beatPos,
+            beatSpanFromPrev = spanFromPrev,
             moveAmplitude = moveAmp,
             moveSpeed = moveSpd,
             movePhase = rng.nextFloat() * (2f * PI.toFloat())
@@ -804,10 +959,10 @@ class RhythmWorldEngine(
                 t.currentX = t.baseX + sin(worldTime * t.moveSpeed + t.movePhase) * t.moveAmplitude
             }
             if (t.pressDepth > 0.001f) {
-                t.pressDepth = (t.pressDepth - dt * 1.55f).coerceAtLeast(0f)
+                t.pressDepth = (t.pressDepth - dt * 1.65f).coerceAtLeast(0f)
             }
             if (t.rippleProgress >= 0f) {
-                t.rippleProgress += dt * 2.15f
+                t.rippleProgress += dt * 2.25f
                 if (t.rippleProgress >= 1f) {
                     t.rippleProgress = -1f
                 }
@@ -815,8 +970,8 @@ class RhythmWorldEngine(
         }
     }
 
-    private fun pruneOldTiles(currentBeat: Int) {
-        while (tiles.isNotEmpty() && tiles[0].beatIndex < currentBeat - 3) {
+    private fun pruneOldTiles(currentBeat: Double) {
+        while (tiles.isNotEmpty() && tiles[0].beatPos < currentBeat - 3.0) {
             tiles.removeAt(0)
         }
     }
@@ -840,7 +995,7 @@ class RhythmWorldEngine(
 
     /** Zero-allocation particle burst using the fixed-capacity particlePool. */
     private fun spawnLandingParticles(x: Float, y: Float, z: Float, isPerfect: Boolean) {
-        val count = if (isPerfect) 26 else 12
+        val count = if (isPerfect) 24 else 12
         val skinGlow = equippedBallSkin.glowColor
         val mainColor = skinGlow ?: if (isPerfect) activePalette.primaryNeon else activePalette.secondaryNeon
         val altColor = equippedBallSkin.rimColor ?: activePalette.accentGlow
@@ -941,7 +1096,7 @@ class RhythmWorldEngine(
 
     private fun updateCameraShake(dt: Float) {
         if (cameraShake > 0f) {
-            cameraShake = (cameraShake - dt * 2.35f).coerceAtLeast(0f)
+            cameraShake = (cameraShake - dt * 2.4f).coerceAtLeast(0f)
         }
         if (cameraFovKick > 0f) {
             cameraFovKick = (cameraFovKick - dt * 4.2f).coerceAtLeast(0f)
